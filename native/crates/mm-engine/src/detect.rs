@@ -38,12 +38,11 @@
 //! beside the projects folder, since our ONNX Runtime differs from Python's). Too few frames to time (a photo): the
 //! remembered plan, else the default.
 //!
-//! **CoreML cache** (onnx_core._coreml_cache): CoreML's compiled copy of each model goes in a folder keyed by the
-//! model file (name, size and a hash of its first and last MiB: builds copy the models with new dates), its pinned
-//! input sizes, the engine and the ONNX Runtime version, so a changed model never loads a stale compile. Compiles not
-//! used for PRUNE_DAYS are deleted (each use marks its folder). Our own base folder (the native app's compiles aren't
-//! Python's), `<base>/coreml`; a cache that won't load is deleted and compiled afresh.
+//! **CoreML cache** (onnx_core._coreml_cache): CoreML's compiled copy of each model is kept in `<base>/coreml`, by
+//! mm_ml::cache's rules (its module doc). Our own base folder (the native app's compiles aren't Python's); a cache
+//! that won't load is deleted and compiled afresh.
 use anyhow::{anyhow, Result};
+use mm_ml::cache::{self as coreml, fnv, FNV0, ORT_VERSION};
 use mm_ml::post;
 use mm_ml::rt::{self, Ep};
 use mm_vision::{resize_u8, Interp, Mat};
@@ -51,14 +50,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Instant;
 
 pub const CANVAS: usize = 1280;
-pub const PRUNE_DAYS: u64 = 14;
 /// The models' names in dets/ (pipeline.CORE), in Core's order.
 pub const CORE: [&str; 3] = ["yolov5m_face_tiled", "retinaface_r50_2x", "pose_full"];
-/// What our ONNX Runtime is (the plan and CoreML caches are keyed by it).
-pub const ORT_VERSION: &str = "onnxruntime-1.31/ort-2.0.0-rc.15";
 
 /// onnx_core.PLANS: model -> engine.
 pub const PLANS: [(&str, [Ep; 3]); 4] = [
@@ -84,68 +80,26 @@ pub fn default_plan() -> String {
     std::env::var("MOJIMASK_PLAN").ok().filter(|p| plan(p).is_some()).unwrap_or_else(|| "default".into())
 }
 
-// ------------------------------------------------------------------------------------------------ CoreML cache
-
-/// FNV-1a 64: our cache key's hash (any stable hash does; md5 isn't in the workspace).
-fn fnv(data: &[u8], mut h: u64) -> u64 {
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-const FNV0: u64 = 0xcbf29ce484222325;
-
-/// The folder for CoreML's compiled copy of a model (module doc), made and marked used; old ones pruned.
-pub fn coreml_cache(base: &Path, model: &Path, ep: Ep, dims: &[(String, i64)]) -> Result<PathBuf> {
-    use std::io::{Read, Seek, SeekFrom};
-    let size = std::fs::metadata(model)?.len();
-    let mut f = std::fs::File::open(model)?;
-    let mut head = vec![0u8; (1 << 20).min(size as usize)];
-    f.read_exact(&mut head)?;
-    f.seek(SeekFrom::Start(size.saturating_sub(1 << 20)))?;
-    let mut tail = vec![];
-    f.read_to_end(&mut tail)?;
-    let content = fnv(&tail, fnv(&head, FNV0));
-    let mut dims = dims.to_vec();
-    dims.sort();
-    let name = model.file_name().unwrap().to_string_lossy().to_string();
-    let key = format!("{name}|{size}|{content:016x}|{dims:?}|{}|{ORT_VERSION}", ep.name());
-    let stem = model.file_stem().unwrap().to_string_lossy().to_string();
-    let base = base.join("coreml");
-    let d = base.join(format!("{stem}-{:016x}", fnv(key.as_bytes(), FNV0)));
-    std::fs::create_dir_all(&d)?;
-    // mark it used (the folder's mtime), then prune the ones unused for PRUNE_DAYS
-    let _ = std::fs::File::open(&d).and_then(|h| h.set_modified(SystemTime::now()));
-    let old = SystemTime::now() - Duration::from_secs(PRUNE_DAYS * 86400);
-    if let Ok(rd) = std::fs::read_dir(&base) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p != d && p.is_dir() && e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < old) {
-                let _ = std::fs::remove_dir_all(&p);
-            }
-        }
-    }
-    Ok(d)
-}
+// ------------------------------------------------------------------------------------------------ sessions
 
 /// onnx_core.session: CPU, or CoreML with its cache (a cache that won't load: deleted, compiled afresh).
 fn open(env: &ort::environment::Environment, model: &Path, ep: Ep, dims: &[(String, i64)], cache: Option<&Path>) -> Result<ort::session::Session> {
     if ep == Ep::Cpu || !coreml_available() {
         return rt::session(env, model, Ep::Cpu, dims, None).map_err(|e| anyhow!("{}: {e}", model.display()));
     }
+    let model = coreml::real(model); // one compile per model, however its path is written
     let dir = match cache {
-        Some(b) => Some(coreml_cache(b, model, ep, dims)?),
+        Some(b) => Some(coreml::folder(&b.join("coreml"), &model, ep, dims)?),
         None => None,
     };
-    match rt::session(env, model, ep, dims, dir.as_deref()) {
+    match rt::session(env, &model, ep, dims, dir.as_deref()) {
         Ok(s) => Ok(s),
         Err(e) => {
             eprintln!("detect: {} would not load with its CoreML cache ({e}); compiling afresh", model.display());
             if let Some(d) = &dir {
                 let _ = std::fs::remove_dir_all(d);
             }
-            rt::session(env, model, ep, dims, None).map_err(|e| anyhow!("{}: {e}", model.display()))
+            rt::session(env, &model, ep, dims, None).map_err(|e| anyhow!("{}: {e}", model.display()))
         }
     }
 }

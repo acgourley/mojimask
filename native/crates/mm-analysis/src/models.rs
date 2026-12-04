@@ -6,6 +6,7 @@
 //! many threads ask. Each thread is handed a copy in turn and keeps it (reid._copies).
 //!
 //! `Engines::cpu()` puts every model on the CPU (bit-identical to Python's CPU sessions; mm_ml::rt's PreferCPU).
+use mm_ml::cache;
 use mm_ml::rt::{self, Ep};
 use ort::session::Session;
 use std::collections::HashMap;
@@ -41,7 +42,7 @@ pub struct Models {
     env: ort::environment::Environment,
     /// models/onnx
     pub dir: PathBuf,
-    /// the CoreML compile cache (onnx_core._coreml_cache's base); None = none
+    /// where CoreML's compiles go (mm_ml::cache's rules: pruned, one per model); None = not kept
     pub cache: Option<PathBuf>,
     pub engines: Engines,
     /// copies of each model (MOJIMASK_FACE_POOL, default 3): threads share them
@@ -80,13 +81,13 @@ impl Models {
         let pool = {
             let mut s = self.sessions.lock().unwrap();
             if !s.contains_key(&key) {
-                let cache = self.cache.as_ref().map(|c| {
-                    let stem = path.file_stem().unwrap().to_string_lossy().to_string();
-                    let d: String = dims.iter().map(|(n, v)| format!("-{n}{v}")).collect();
-                    c.join(format!("{stem}-{}{d}", ep.name()))
-                });
+                let real = cache::real(path); // one compile per model, however its path is written
+                let dir = match &self.cache {
+                    Some(c) if matches!(ep, Ep::Gpu | Ep::Ane) => cache::folder(c, &real, ep, dims).ok(),
+                    _ => None,
+                };
                 let v: Vec<Mutex<Session>> = (0..self.pool_of(path))
-                    .map(|_| Mutex::new(rt::session(&self.env, path, ep, dims, cache.as_deref()).expect("open model")))
+                    .map(|_| Mutex::new(rt::session(&self.env, &real, ep, dims, dir.as_deref()).expect("open model")))
                     .collect();
                 s.insert(key.clone(), Arc::new(v));
             }
