@@ -51,7 +51,8 @@ Rectangle {
     }
 
     // keys: review.html's, sent to the store (editor_key); typing in a field keeps its own
-    readonly property bool keysOn: active && !(addField.activeFocus)
+    property bool typingEmoji: false    // in the selection's any-emoji field
+    readonly property bool keysOn: active && !(addField.activeFocus || typingEmoji)
     Shortcut { enabled: page.keysOn; sequence: "Space"; onActivated: page.proj ? page.key("Space") : store.call("toggle_play") }
     Shortcut { enabled: page.keysOn; sequence: "Right"; onActivated: page.proj ? page.key("Right") : store.call("step", { d: 1 }) }
     Shortcut { enabled: page.keysOn; sequence: "Left"; onActivated: page.proj ? page.key("Left") : store.call("step", { d: -1 }) }
@@ -660,10 +661,11 @@ Rectangle {
                             onAccepted: { store.call("editor_palette_add", { text: text }); text = "" }
                         }
                         Text { visible: addField.visible; text: T.t("emojiset.drop_hint"); font.family: Theme.body; font.pixelSize: 11; color: Theme.dim }
-                        Row {
+                        ColumnLayout {
                             visible: esSec.es.overrides > 0
-                            spacing: 6
-                            Text { text: esSec.es.overrides_text || ""; font.family: Theme.body; font.pixelSize: 12; color: Theme.dim }
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Text { text: esSec.es.overrides_text || ""; font.family: Theme.body; font.pixelSize: 12; color: Theme.dim; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                             Text {
                                 objectName: "preset-clear"
                                 text: T.t("emojiset.clear"); font.family: Theme.body; font.pixelSize: 12; color: Theme.accent
@@ -869,6 +871,21 @@ Rectangle {
                 MmButton { objectName: "sel-trim-end"; visible: !s.hidden; small: true; text: T.t("edit.sel.trim_end"); tip: T.t("edit.sel.trim_end_tip"); onClicked: store.call("editor_act", { what: "trim_end" }) }
                 MmButton { objectName: "sel-emoji"; visible: !s.hidden; small: true; text: T.t("edit.sel.emoji"); onClicked: store.call("editor_act", { what: "emoji" }) }
                 MmButton { objectName: "sel-show"; visible: !s.hidden; small: true; text: s.shown ? T.t("edit.sel.mask_again") : T.t("edit.sel.unmask"); tip: "U"; onClicked: store.call("editor_act", { what: "toggle_show" }) }
+            }
+            TextField {
+                id: selOther
+                objectName: "sel-other-emoji"
+                onActiveFocusChanged: page.typingEmoji = activeFocus
+                Component.onDestruction: page.typingEmoji = false
+                visible: !s.hidden && page.vw.style === "emoji"
+                Layout.fillWidth: true
+                placeholderText: T.t("emoji.other")
+                color: Theme.text; placeholderTextColor: Theme.faint
+                font.family: Theme.body; font.pixelSize: 13
+                background: Rectangle { radius: 8; color: Theme.deep; border.color: selOther.activeFocus ? Theme.accent : Theme.line }
+                hoverEnabled: true
+                ToolTip.visible: hovered; ToolTip.delay: 600; ToolTip.text: T.t("emoji.other_tip")
+                onAccepted: { if (text.trim()) store.call("editor_emoji", { text: text }); text = ""; focus = false }
             }
             Row {
                 visible: !s.hidden && !!s.trim

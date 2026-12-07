@@ -15,6 +15,12 @@
 //! last facts back out of the log, like any other change. A change of emoji preset (`palette`) re-derives too:
 //! hand-picked emoji belong to the preset they were picked under.
 //!
+//! **Picking outside the set:** giving someone an emoji that the preset in use doesn't have moves the video to Custom
+//! ([`Project::post_facts`]): Custom becomes a copy of that preset's list, in its order, so everyone dealt from it
+//! keeps their emoji (the deal is by id into the list), and the preset's hand picks are copied over. The new emoji is
+//! that person's pick and isn't added to the list, which would deal everyone again. Whatever Custom held before is
+//! replaced. One step on undo.
+//!
 //! **Covers you place** (edits.manual[id]: keys you placed, prop followed from them, ev the frames with face
 //! evidence, pv the follower's version):
 //! - [`Project::split_cover`]: split a cover in two at a frame: the part before t stays mid, the rest becomes a new
@@ -36,6 +42,7 @@
 //! bodies with SFace / OSNet). Decision lists here hold the scan's records only.
 use crate::facts as FX;
 use crate::ops::{self, DERIVED};
+use crate::palettes;
 use crate::pyjson::{self, py_round, py_round_int, write_atomic, Dict, Py};
 use crate::pydict;
 use std::collections::{BTreeMap, HashMap};
@@ -55,12 +62,14 @@ pub const MANUAL_HOLD: i64 = 10;
 pub enum Step {
     Ops { ops: Vec<Py>, label: String },
     Facts { remove: Vec<i64>, restore: Vec<Py>, label: String },
+    /// Several steps taken back together, the last first.
+    All { steps: Vec<Step>, label: String },
 }
 
 impl Step {
     fn label(&self) -> &str {
         match self {
-            Step::Ops { label, .. } | Step::Facts { label, .. } => label,
+            Step::Ops { label, .. } | Step::Facts { label, .. } | Step::All { label, .. } => label,
         }
     }
 }
@@ -477,6 +486,10 @@ impl Project {
                 }
                 Ok(Step::Ops { ops: back, label })
             }
+            Step::All { steps, label } => {
+                let back = steps.into_iter().rev().map(|s| self.take(s)).collect::<Result<Vec<_>, _>>()?;
+                Ok(Step::All { steps: back, label })
+            }
         }
     }
 
@@ -519,7 +532,51 @@ impl Project {
         let add = body.get("facts").as_list().cloned().unwrap_or_default();
         let label = body.get("label").as_str().unwrap_or("").to_string();
         let page = body.get("page").as_str().unwrap_or("").to_string();
+        if self.outside_the_set(&add) {
+            return self.pick_in_custom(add, &label, &page);
+        }
         self.change_facts(&add, &[], &label, &page, None, None).map(|_| ())
+    }
+
+    /// Whether these facts give someone an emoji the preset in use (not Custom) doesn't have.
+    fn outside_the_set(&self, add: &[Py]) -> bool {
+        if self.edits.get("palette").as_str() == Some("custom") {
+            return false;
+        }
+        let set = palettes::for_edits(&self.edits);
+        add.iter().any(|f| f.get("kind").as_str() == Some("emoji")
+            && f.get("value").as_str().is_some_and(|v| !v.is_empty() && !set.iter().any(|e| e == v)))
+    }
+
+    /// Move to Custom as a copy of the preset in use, then add `add` (see the module docs).
+    fn pick_in_custom(&mut self, add: Vec<Py>, label: &str, page: &str) -> Result<(), Refused> {
+        let set: Vec<Py> = palettes::for_edits(&self.edits).into_iter().map(Py::Str).collect();
+        let mut facts: Vec<Py> = self.edits.get("emoji").as_dict().map(|picks| picks.iter().filter_map(|(tid, e)| {
+            let pieces = self.edits.get("people").get(tid.trim_start_matches('@')).get("pieces");
+            pieces.truthy().then(|| pydict![("kind", "emoji"), ("pieces", pieces.clone()), ("value", e.clone())])
+        }).collect()).unwrap_or_default();
+        facts.extend(add);
+        let old: Vec<i64> = self.facts().iter()
+            .filter(|f| f.get("kind").as_str() == Some("emoji") && f.get("preset").as_str() == Some("custom"))
+            .map(FX::fid).collect();
+        self.apply_ops(&[
+            pydict![("op", "set"), ("path", vec![Py::from("palette")]), ("value", "custom")],
+            pydict![("op", "set"), ("path", vec![Py::from("palette_custom")]), ("value", Py::List(set))],
+        ], label, true)?;
+        let switched = self.undo.pop().expect("the switch is a step"); // (the palette always changes here)
+        let before = self.facts.clone();
+        match self.change_facts(&facts, &old, label, page, None, None) {
+            Ok(_) => {
+                let picked = self.undo.pop().expect("the picks are a step");
+                self.remember(Step::All { steps: vec![switched, picked], label: label.to_string() });
+                Ok(())
+            }
+            Err(e) => {
+                self.facts = before; // nothing was saved: forget what was retracted
+                self.take(switched)?;
+                Err(e)
+            }
+        }
     }
 
     fn decision_files(&self) -> Vec<PathBuf> {
@@ -878,6 +935,37 @@ mod tests {
         assert_eq!(m3.get("prop").as_dict().unwrap().len(), 12 + 10);
         assert_eq!(m3.get("pv"), &Py::Int(3));
         assert!(p.undo_correction("m3", 10, &mut Still).unwrap_err().error.starts_with("that's the only place"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_pick_outside_the_set_moves_to_custom() {
+        let (d, mut p) = project();
+        let say = |p: &mut Project, piece: &str, e: &str| {
+            let body = format!(r#"{{"facts": [{{"kind": "emoji", "pieces": ["{piece}"], "value": "{e}"}}], "label": "emoji"}}"#);
+            p.post_facts(&Py::parse(&body).unwrap()).unwrap();
+        };
+        let set = palettes::for_edits(&p.edits);
+        say(&mut p, "1", &set[1]); // in the set: a pick like any other
+        assert!(p.edits.get("palette").is_null());
+        say(&mut p, "5", "🦄");
+        assert_eq!(p.edits.get("palette").as_str(), Some("custom"));
+        assert_eq!(palettes::for_edits(&p.edits), set); // so everyone else is dealt what they had
+        assert_eq!(p.edits.get("emoji").get("@1").as_str(), Some(set[1].as_str()));
+        assert_eq!(p.edits.get("emoji").get("@5").as_str(), Some("🦄"));
+        // one step back, one forward
+        p.undo_last(false).unwrap();
+        assert!(p.edits.get("palette").is_null());
+        assert!(p.edits.get("emoji").get("@5").is_null());
+        assert_eq!(p.edits.get("emoji").get("@1").as_str(), Some(set[1].as_str()));
+        p.undo_last(true).unwrap();
+        assert_eq!(p.edits.get("emoji").get("@5").as_str(), Some("🦄"));
+        // forking again from a preset replaces what Custom held
+        p.post_ops(&Py::parse(r#"{"ops": [{"op": "set", "path": ["palette"], "value": "flock"}]}"#).unwrap()).unwrap();
+        say(&mut p, "1", "🐙");
+        assert!(p.edits.get("emoji").get("@5").is_null());
+        assert_eq!(p.edits.get("emoji").get("@1").as_str(), Some("🐙"));
+        assert_eq!(palettes::for_edits(&p.edits), ["🐑", "🐏"]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

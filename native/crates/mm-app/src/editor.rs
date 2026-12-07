@@ -650,6 +650,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("editor_draw", "{x0, y0, x1, y1}: drag out a box (video px): corrects the selected hand-made cover here, else adds one"),
     ("editor_move", "{piece, dx, dy}: move a hand-made cover on the shown frame by (dx, dy) video px (its placement here)"),
     ("editor_act", "{what}: notface | restore | split | trim_start | trim_end | restore_length | undo_correction | emoji | toggle_show"),
+    ("editor_emoji", "{text}: give the selected box's person the first emoji in text (one outside the preset moves to Custom)"),
     ("editor_style", "{style}: emoji | blur | pixelate | solid | portrait | orb (the edits' cover_style; orb: developer only)"),
     ("editor_toggle", "{what}: view (V) | depth (D) | pose (B) | keys (?)"),
     ("editor_light", "{key, value, live?}: a lighting setting; live: drawn but not saved yet (a slider being dragged)"),
@@ -683,6 +684,10 @@ pub fn dispatch(sh: &Arc<Shared>, cmd: &str, a: &Value) -> Result<Value> {
         }
         "editor_move" => move_manual(sh, s("piece").ok_or_else(|| anyhow!("editor_move: missing 'piece'"))?, num("dx")?, num("dy")?),
         "editor_act" => act(sh, &s("what").ok_or_else(|| anyhow!("editor_act: missing 'what'"))?),
+        "editor_emoji" => {
+            let e = first_emoji(&s("text").unwrap_or_default()).ok_or_else(|| anyhow!("editor_emoji: no emoji in 'text'"))?;
+            act(sh, &format!("emoji {e}"))
+        }
         "editor_style" => {
             let st = s("style").ok_or_else(|| anyhow!("editor_style: missing 'style'"))?;
             if !STYLES.contains(&st.as_str()) {
@@ -1076,6 +1081,7 @@ fn act(sh: &Arc<Shared>, what: &str) -> Result<Value> {
                 let next = p[((i + 1) as usize) % p.len()].clone();
                 facts(sh, "emoji", person_pieces(&doc, &person), json!(next), "emoji", json!({}))
             }
+            w if w.starts_with("emoji ") => facts(sh, "emoji", person_pieces(&doc, &person), json!(&w[6..]), "emoji", json!({})),
             w => bail!("editor_act: no action {w}"),
         }
     });
@@ -1116,6 +1122,11 @@ pub fn why(sh: &Arc<Shared>) -> Result<Value> {
     crate::commands::dispatch(sh, "go", &json!({"page": "decisions", "piece": base_of(&p)}))
 }
 
+/// The first emoji in some typed or pasted text.
+pub fn first_emoji(text: &str) -> Option<String> {
+    graphemes_emoji(text).into_iter().next()
+}
+
 fn graphemes_emoji(s: &str) -> Vec<String> {
     // emoji_set_ui.js parseEmoji: grapheme clusters that are pictographs. Without a segmenter: a pictograph plus the
     // joiners, variation selectors, skin tones and keycaps that follow it.
@@ -1131,7 +1142,8 @@ fn graphemes_emoji(s: &str) -> Vec<String> {
             continue;
         }
         let pict = u >= 0x2190 && !c.is_alphanumeric() || (0x1F1E6..=0x1F1FF).contains(&u);
-        if ext || (join && pict) {
+        let flag = (0x1F1E6..=0x1F1FF).contains(&u) && cur.chars().count() == 1 && cur.chars().all(|f| (0x1F1E6..=0x1F1FF).contains(&(f as u32)));
+        if ext || flag || (join && pict) {
             cur.push(c);
             join = false;
             continue;

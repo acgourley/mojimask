@@ -439,6 +439,8 @@
   "people.pick_emoji": "Pick their emoji",
   "people.pick_emoji_now": "Pick their emoji, now {emoji}",
   "people.name_placeholder": "Add a name",
+  "emoji.other": "any other emoji… (Enter)",
+  "emoji.other_tip": "Type or paste one (⌃⌘Space). One outside the preset moves this video to Custom; everyone else keeps theirs.",
   "people.name_label": "Name",
   "people.mask_label": "Masked or unmasked",
   "people.masked": "Masked",

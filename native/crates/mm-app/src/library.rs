@@ -1345,6 +1345,11 @@ pub fn cmd_people_say(sh: &Arc<Shared>, tid: String, kind: String, value: Value)
     if !["show", "name", "emoji"].contains(&kind.as_str()) {
         bail!("people_say: kind is show, name or emoji");
     }
+    // typed or pasted: its first emoji ("" still clears the pick)
+    let value = match value.as_str().filter(|s| kind == "emoji" && !s.is_empty()) {
+        Some(s) => json!(crate::editor::first_emoji(s).ok_or_else(|| anyhow!("people_say: no emoji in '{s}'"))?),
+        None => value,
+    };
     queue(sh, move |sh| {
         let r = (|| -> Result<()> {
             let (pid, pieces) = {

@@ -167,6 +167,21 @@ Rectangle {
                         }
                     }
                 }
+                TextField {
+                    id: otherEmoji
+                    objectName: "other-emoji-" + card.c.tid
+                    visible: card.c.palette_open && !card.c.shown
+                    Layout.fillWidth: true
+                    placeholderText: T.t("emoji.other")
+                    placeholderTextColor: Theme.faint
+                    color: Theme.text
+                    font.family: Theme.body; font.pixelSize: Theme.small
+                    padding: 8; leftPadding: 10
+                    background: Rectangle { radius: 8; color: Theme.deep; border.color: otherEmoji.activeFocus ? Theme.accent : Theme.line }
+                    hoverEnabled: true
+                    ToolTip.visible: hovered; ToolTip.delay: 600; ToolTip.text: T.t("emoji.other_tip")
+                    onAccepted: { if (text.trim()) store.call("people_say", { tid: card.c.tid, kind: "emoji", value: text }); text = "" }
+                }
                 SegTabs {
                     objectName: "mask-" + card.c.tid
                     Layout.fillWidth: true
