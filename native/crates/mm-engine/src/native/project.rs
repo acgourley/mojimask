@@ -440,6 +440,15 @@ impl Proj {
                 self.changed();
                 self.doc_reply(json!({}))?
             }
+            "/api/follow" => {
+                let (piece, t) = (body["piece"].as_str().map(String::from).unwrap_or_else(|| body["piece"].to_string()), int("t")?);
+                let mut f = self.follower();
+                let r = self.doc.lock().unwrap().follow_placement(&piece, t, f.as_mut());
+                *self.follow.lock().unwrap() = Some(f);
+                r?;
+                self.changed();
+                self.doc_reply(json!({}))?
+            }
             "/api/split_cover" => {
                 let (piece, t) = (body["piece"].as_str().map(String::from).unwrap_or_else(|| body["piece"].to_string()), int("t")?);
                 let new = self.doc.lock().unwrap().split_cover(&piece, t)?;

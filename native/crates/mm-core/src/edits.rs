@@ -27,9 +27,21 @@
 //!   cover, each with explicit first/last frames so neither carries on over the other. A half without a keyframe
 //!   gets one where its path is, at its first (or last) frame. The new cover joins mid's card (its named Person, else
 //!   a link to mid), like a split track; you then move whichever half is wrong. One step on undo.
-//! - [`Project::undo_correction`]: take back where you placed cover mid on frame t and re-follow the cover from your
-//!   other placements, so the path that placement made goes too, not just the one frame. The cover's only placement
-//!   can't go (use Not a face, or end / start the box). One undo step.
+//! - **Keyframes** ([`Project::follow_placement`], [`follow_keys`]; the user's design, 2026-12-07): every box you
+//!   place is a keyframe and the cover passes through all of them. Its path is made from the keyframes alone, so
+//!   adding, moving or taking one away changes the path only as far as the keyframes either side of it. Before the
+//!   first keyframe and after the last, the box is followed ([`propagate`]).
+//! - **Between two keyframes** ([`between`]): flow runs forward from the earlier and backward from the later, and the
+//!   two are blended (the forward pass counting most near the earlier keyframe), so the path meets both exactly. Where
+//!   only one pass got through, it alone; where neither did, straight across (camera-compensated, [`manual_boxes`]).
+//!   If the two passes are ever more than FLOW_AGREE box sizes apart, neither is trusted and the whole stretch goes
+//!   straight across: flow from one keyframe alone went the wrong way through a whip pan between boxes placed 2 and 3
+//!   frames apart (a party clip, 2026-12-07). Keyframes more than MANUAL_MAX_GAP frames apart aren't joined: each is
+//!   followed towards the other, as far as halfway. No face snapping between keyframes: both ends are yours.
+//! - **Ids** are never used again ([`next_cover_number`], edits.manual_next): facts and links about a deleted cover
+//!   stay in the project, and a new cover must not inherit them.
+//! - [`Project::undo_correction`]: delete your keyframe on frame t; the path is made again from the others. The
+//!   cover's only keyframe can't go (delete the box instead). One undo step.
 //! - [`propagate`]: follow a box you placed forward and backward from frame t. Each frame: local flow moves it; a
 //!   weak detection or skeleton head within half a box is taken as the face and the box snaps to it (those frames
 //!   are the evidence). It stops when flow fails, when it has gone PROP_BLIND_S without evidence, or when an
@@ -51,11 +63,12 @@ use std::path::{Path, PathBuf};
 pub const EDITS: &str = "edits.json";
 pub const DECISIONS: &str = "decisions_"; // decisions_<kind>.json
 pub const UNDO_KEEP: usize = 200;
-pub const PROP_VERSION: i64 = 3; // edits.manual[id].pv: covers followed by this version of propagate()
+pub const PROP_VERSION: i64 = 5; // edits.manual[id].pv: covers followed by this version of propagate()
 pub const PROP_SNAP: f64 = 0.5; // box sizes: a weak detection or skeleton head this close is the face -> snap to it
 pub const PROP_BLIND_S: f64 = 0.5; // seconds a cover may run on without any such evidence before it stops
 pub const MANUAL_MAX_GAP: i64 = 90; // frames: a longer gap between two of a cover's boxes is left empty
 pub const MANUAL_HOLD: i64 = 10;
+pub const FLOW_AGREE: f64 = 0.5; // box sizes: flow from two keyframes further apart than this anywhere -> straight across
 
 /// One step on the undo history.
 #[derive(Clone, Debug)]
@@ -278,47 +291,157 @@ fn iou(a: [f64; 4], b: [f64; 4]) -> f64 {
 /// Follow a box you placed (a cover) forward and backward from frame t -> (prop {frame: box} in the order found,
 /// ev [frames]). See the module docs for the rules.
 pub fn propagate(g: &Geometry, f: &mut dyn Follow, t: i64, c: [f64; 3], limit: i64) -> (Vec<(i64, [f64; 3])>, Vec<i64>) {
+    let (mut prop, mut ev) = propagate_dir(g, f, t, c, limit, 1);
+    let (p2, e2) = propagate_dir(g, f, t, c, limit, -1);
+    prop.extend(p2);
+    ev.extend(e2);
+    ev.sort();
+    (prop, ev)
+}
+
+/// [`propagate`] one way: step 1 forward, -1 back.
+pub fn propagate_dir(g: &Geometry, f: &mut dyn Follow, t: i64, c: [f64; 3], limit: i64, step: i64) -> (Vec<(i64, [f64; 3])>, Vec<i64>) {
     let mut prop = vec![];
     let mut ev = vec![];
     let blind_max = 3.max(py_round_int(PROP_BLIND_S * g.fps));
-    for step in [1i64, -1] {
-        let (mut cur, mut covered, mut blind) = (c, 0, 0);
-        for k in 1..=limit {
-            let u = t + step * k;
-            if !(0 <= u && u < g.n) {
-                break;
-            }
-            let Some(mut nxt) = f.flow_step(u - step, u, cur) else { break };
-            if !(0.0 <= nxt[0] && nxt[0] < g.w && 0.0 <= nxt[1] && nxt[1] < g.h) {
-                break;
-            }
-            if let Some(seen) = f.face_evidence(u, nxt, cur, step) {
-                nxt = seen;
-                blind = 0;
-                ev.push(u);
-            } else {
-                blind += 1;
-                if blind > blind_max {
-                    break;
-                }
-            }
-            nxt[2] = nxt[2].max(0.67 * c[2]).min(1.5 * c[2]); // size stays near the placed box's
-            cur = nxt;
-            prop.push((u, cur.map(|v| py_round(v, 1))));
-            let b = from_cs(cur);
-            // an automatic box on this face: overlapping, or centred on it (a cover can be bigger than the
-            // face, e.g. seeded from a box that drifted off a nearer, bigger face, so overlap alone misses it)
-            let on = g.auto.iter().filter_map(|tr| tr.get(&u)).any(|ab| {
-                iou(from_cs(*ab), b) > 0.4 || (ab[0] - cur[0]).hypot(ab[1] - cur[1]) < 0.25 * ab[2].min(cur[2])
-            });
-            covered = if on { covered + 1 } else { 0 };
-            if covered >= 3 {
+    let (mut cur, mut covered, mut blind) = (c, 0, 0);
+    for k in 1..=limit {
+        let u = t + step * k;
+        if !(0 <= u && u < g.n) {
+            break;
+        }
+        let Some(mut nxt) = f.flow_step(u - step, u, cur) else { break };
+        if !(0.0 <= nxt[0] && nxt[0] < g.w && 0.0 <= nxt[1] && nxt[1] < g.h) {
+            break;
+        }
+        if let Some(seen) = f.face_evidence(u, nxt, cur, step) {
+            nxt = seen;
+            blind = 0;
+            ev.push(u);
+        } else {
+            blind += 1;
+            if blind > blind_max {
                 break;
             }
         }
+        nxt[2] = nxt[2].max(0.67 * c[2]).min(1.5 * c[2]); // size stays near the placed box's
+        cur = nxt;
+        prop.push((u, cur.map(|v| py_round(v, 1))));
+        let b = from_cs(cur);
+        // an automatic box on this face: overlapping, or centred on it (a cover can be bigger than the
+        // face, e.g. seeded from a box that drifted off a nearer, bigger face, so overlap alone misses it)
+        let on = g.auto.iter().filter_map(|tr| tr.get(&u)).any(|ab| {
+            iou(from_cs(*ab), b) > 0.4 || (ab[0] - cur[0]).hypot(ab[1] - cur[1]) < 0.25 * ab[2].min(cur[2])
+        });
+        covered = if on { covered + 1 } else { 0 };
+        if covered >= 3 {
+            break;
+        }
     }
-    ev.sort();
     (prop, ev)
+}
+
+/// Plain flow from your box c on frame a towards frame b, one frame at a time: the frames strictly between that it
+/// reaches before flow fails or the box's centre leaves the picture.
+fn flow_run(g: &Geometry, f: &mut dyn Follow, a: i64, c: [f64; 3], b: i64) -> HashMap<i64, [f64; 3]> {
+    let step = if b > a { 1 } else { -1 };
+    let mut out = HashMap::new();
+    let mut cur = c;
+    let mut u = a + step;
+    while u != b {
+        let Some(nxt) = f.flow_step(u - step, u, cur) else { break };
+        if !(0.0 <= nxt[0] && nxt[0] < g.w && 0.0 <= nxt[1] && nxt[1] < g.h) {
+            break;
+        }
+        cur = [nxt[0], nxt[1], nxt[2].max(0.67 * c[2]).min(1.5 * c[2])];
+        out.insert(u, cur);
+        u += step;
+    }
+    out
+}
+
+/// The path between two of your keyframes (a, ca) and (b, cb), a < b -> (prop, ev). See the module docs ("Between
+/// two keyframes").
+pub fn between(g: &Geometry, f: &mut dyn Follow, a: i64, ca: [f64; 3], b: i64, cb: [f64; 3]) -> (Vec<(i64, [f64; 3])>, Vec<i64>) {
+    if b - a <= 1 {
+        return (vec![], vec![]);
+    }
+    if b - a > MANUAL_MAX_GAP {
+        // too far apart to join: each is followed towards the other, as far as halfway
+        let half = (b - a - 1) / 2;
+        let (mut prop, mut ev) = propagate_dir(g, f, a, ca, half, 1);
+        let (p2, e2) = propagate_dir(g, f, b, cb, b - a - 1 - half, -1);
+        prop.extend(p2);
+        ev.extend(e2);
+        ev.sort();
+        return (prop, ev);
+    }
+    let fwd = flow_run(g, f, a, ca, b);
+    let bwd = flow_run(g, f, b, cb, a);
+    let mut out = vec![];
+    for u in a + 1..b {
+        let al = (u - a) as f64 / (b - a) as f64;
+        let c = match (fwd.get(&u), bwd.get(&u)) {
+            (Some(p), Some(q)) => {
+                if (p[0] - q[0]).hypot(p[1] - q[1]) > FLOW_AGREE * 0.5 * (p[2] + q[2]) {
+                    return (vec![], vec![]); // they disagree: neither is trusted, the box goes straight across
+                }
+                [0, 1, 2].map(|i| (1.0 - al) * p[i] + al * q[i])
+            }
+            (Some(p), None) => *p,
+            (None, Some(q)) => *q,
+            (None, None) => continue, // straight across (manual_boxes)
+        };
+        out.push((u, c.map(|v| py_round(v, 1))));
+    }
+    (out, vec![])
+}
+
+/// Re-make a cover's followed path from your keyframes `keys` (sorted by frame): only the stretch from the keyframe
+/// before frame t to the one after it (everything, when t is None), so a keyframe added, moved or taken away at t
+/// changes the path as far as its neighbours and no further.
+pub fn follow_keys(g: &Geometry, f: &mut dyn Follow, keys: &[(i64, [f64; 3])], around: Option<i64>, prop: &mut Dict, ev: &mut Vec<i64>) {
+    let (lo, hi) = match around {
+        Some(t) => (keys.iter().map(|k| k.0).filter(|k| *k < t).max(), keys.iter().map(|k| k.0).filter(|k| *k > t).min()),
+        None => (None, None),
+    };
+    let ours = |u: i64| lo.is_none_or(|lo| lo < u) && hi.is_none_or(|hi| u < hi);
+    let kept: Dict = prop.iter().filter(|(k, _)| k.parse::<i64>().is_ok_and(|u| !ours(u))).map(|(k, v)| (k.to_string(), v.clone())).collect();
+    *prop = kept;
+    ev.retain(|u| !ours(*u));
+    let ks: Vec<(i64, [f64; 3])> = keys.iter().copied().filter(|(k, _)| lo.is_none_or(|lo| *k >= lo) && hi.is_none_or(|hi| *k <= hi)).collect();
+    let mut new: Vec<(i64, [f64; 3])> = vec![];
+    let mut new_ev: Vec<i64> = vec![];
+    if let (None, Some(first)) = (lo, ks.first()) {
+        let (p, e) = propagate_dir(g, f, first.0, first.1, 60, -1);
+        new.extend(p);
+        new_ev.extend(e);
+    }
+    for w in ks.windows(2) {
+        let (p, e) = between(g, f, w[0].0, w[0].1, w[1].0, w[1].1);
+        new.extend(p);
+        new_ev.extend(e);
+    }
+    if let (None, Some(last)) = (hi, ks.last()) {
+        let (p, e) = propagate_dir(g, f, last.0, last.1, 60, 1);
+        new.extend(p);
+        new_ev.extend(e);
+    }
+    let is_key = |u: i64| keys.iter().any(|k| k.0 == u);
+    for (u, c) in new {
+        if ours(u) && !is_key(u) {
+            prop.insert(&u.to_string(), Py::List(c.iter().map(|v| Py::Float(*v)).collect()));
+        }
+    }
+    ev.extend(new_ev.into_iter().filter(|u| ours(*u) && !is_key(*u)));
+    ev.sort();
+    ev.dedup();
+}
+
+/// The number of the next cover made by hand ("m<n>"): one above every id ever given.
+pub fn next_cover_number(edits: &Py) -> i64 {
+    let top = edits.get("manual").as_dict().and_then(|d| d.keys().filter_map(|k| k.strip_prefix('m')?.parse::<i64>().ok()).max());
+    top.unwrap_or(0).max(edits.get("manual_next").as_i64().unwrap_or(0)) + 1
 }
 
 /// prop as the server sends and saves it: {"<frame>": [cx, cy, s]}.
@@ -688,15 +811,13 @@ impl Project {
             }
             halves.push(h);
         }
-        let top = e.get("manual").as_dict().map(|d| d.keys().filter_map(|k| {
-            let r: String = k.chars().skip(1).collect();
-            (!r.is_empty() && r.chars().all(|c| c.is_ascii_digit())).then(|| r.parse::<i64>().unwrap_or(0))
-        }).max().unwrap_or(0)).unwrap_or(0).max(0);
-        let new = format!("m{}", top + 1);
+        let number = next_cover_number(&e);
+        let new = format!("m{number}");
         let mut opl = vec![
             pydict![("op", "set"), ("path", vec![Py::from("manual"), Py::from(mid)]), ("value", halves[0].clone())],
             pydict![("op", "set"), ("path", vec![Py::from("manual"), Py::from(&new)]), ("value", halves[1].clone())],
         ];
+        opl.push(pydict![("op", "set"), ("path", vec![Py::from("manual_next")]), ("value", number)]);
         let pid = e.get("people").as_dict().and_then(|ps| ps.iter()
             .find(|(_, pp)| pp.get("pieces").as_list().is_some_and(|l| l.contains(&Py::from(mid)))).map(|(p, _)| p.to_string()));
         match pid {
@@ -737,21 +858,11 @@ impl Project {
         let rest: Vec<(i64, Py)> = keys.into_iter().filter(|(k, _)| *k != t).collect();
         self.geometry().map_err(|e| Refused { code: 500, error: e })?;
         let g = self.geometry.as_ref().unwrap();
-        let mut prop = Dict::new();
-        let mut ev: Vec<i64> = vec![];
-        for (k, c) in &rest {
-            // in the order they were placed; the first to reach a frame sets it
-            let c = box3(c).ok_or_else(|| bad("a box: [cx, cy, s]"))?;
-            let (p, e_) = propagate(g, follow, *k, c, 60);
-            for (u, v) in p {
-                if !rest.iter().any(|(r, _)| *r == u) && !prop.contains(&u.to_string()) {
-                    prop.insert(u.to_string(), Py::List(v.iter().map(|x| Py::Float(*x)).collect()));
-                }
-            }
-            ev.extend(e_);
-        }
-        ev.sort();
-        ev.dedup();
+        let mut placed = rest.iter().map(|(k, c)| box3(c).map(|c| (*k, c)).ok_or_else(|| bad("a box: [cx, cy, s]"))).collect::<Result<Vec<_>, _>>()?;
+        placed.sort_by_key(|k| k.0);
+        let mut prop = m.get("prop").as_dict().cloned().unwrap_or_default();
+        let mut ev: Vec<i64> = m.get("ev").as_list().map(|l| l.iter().filter_map(Py::as_i64).collect()).unwrap_or_default();
+        follow_keys(g, follow, &placed, Some(t), &mut prop, &mut ev);
         let restd: Dict = rest.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
         let path = |k: &str| Py::List(vec![Py::from("manual"), Py::from(mid), Py::from(k)]);
         self.apply_ops(&[
@@ -773,11 +884,33 @@ impl Project {
         Ok(pydict![("prop", prop_json(&prop)), ("ev", ev.into_iter().map(Py::Int).collect::<Vec<_>>()), ("pv", PROP_VERSION)])
     }
 
+    /// POST /api/follow: {piece, t}: re-make cover `piece`'s path around your keyframe on frame t ([`follow_keys`]).
+    /// Not an undo step: undoing the placement takes the path back with it.
+    pub fn follow_placement(&mut self, mid: &str, t: i64, follow: &mut dyn Follow) -> Result<(), Refused> {
+        let m = self.edits.get("manual").get(mid).clone();
+        let c = box3(m.get("keys").get(&t.to_string())).ok_or_else(|| bad(format!("you didn't place {mid} on frame {t}")))?;
+        let mut keys = frames_of(m.get("keys"))?;
+        keys.sort_by_key(|k| k.0);
+        let g = self.geometry().map_err(|e| Refused { code: 500, error: e })?;
+        if !(0 <= t && t < g.n) || c[2] <= 0.0 {
+            return Err(bad("t: a frame, c: [cx, cy, s]"));
+        }
+        let mut prop = m.get("prop").as_dict().cloned().unwrap_or_default();
+        let mut ev: Vec<i64> = m.get("ev").as_list().map(|l| l.iter().filter_map(Py::as_i64).collect()).unwrap_or_default();
+        follow_keys(g, follow, &keys, Some(t), &mut prop, &mut ev);
+        let path = |k: &str| Py::List(vec![Py::from("manual"), Py::from(mid), Py::from(k)]);
+        self.apply_ops(&[
+            pydict![("op", "set"), ("path", path("prop")), ("value", prop)],
+            pydict![("op", "set"), ("path", path("ev")), ("value", ev.into_iter().map(Py::Int).collect::<Vec<_>>())],
+            pydict![("op", "set"), ("path", path("pv")), ("value", PROP_VERSION)],
+        ], "", false)?;
+        Ok(())
+    }
+
     /// Once per cover, when a project opens: re-follow covers made by an older propagate() (no edits.manual[id].pv)
-    /// from their own keyframes, so a project made before the change gets the shorter, evidence-snapped paths too.
-    /// Like a page building a cover (app.html coverFor), each keyframe is followed in turn, first one first, and the
-    /// first keyframe to reach a frame sets it. Saved as one change that undo skips: it only re-derives paths from
-    /// your keyframes and changes no answer. Returns how many covers were re-followed.
+    /// from their own keyframes ([`follow_keys`]), so a project made before a change to the rules gets today's paths.
+    /// Saved as one change that undo skips: it only re-derives paths from your keyframes and changes no answer.
+    /// Returns how many covers were re-followed.
     pub fn refollow_covers(&mut self, follow: &mut dyn Follow) -> Result<usize, Refused> {
         let manual = self.edits.get("manual").as_dict().cloned().unwrap_or_default();
         self.geometry().map_err(|e| Refused { code: 500, error: e })?;
@@ -789,22 +922,10 @@ impl Project {
                 continue;
             }
             let keys = m.get("keys").as_dict().cloned().unwrap_or_default();
-            let mut prop = Dict::new();
-            let mut ev: Vec<i64> = vec![];
-            for (t, c) in keys.iter() {
-                let t: i64 = t.trim().parse().map_err(|_| bad(format!("invalid literal for int() with base 10: '{t}'")))?;
-                let c = box3(c).ok_or_else(|| bad("a box: [cx, cy, s]"))?;
-                let (p, e) = propagate(g, follow, t, c, 60);
-                for (u, v) in p {
-                    let k = u.to_string();
-                    if !keys.contains(&k) && !prop.contains(&k) {
-                        prop.insert(k, Py::List(v.iter().map(|x| Py::Float(*x)).collect()));
-                    }
-                }
-                ev.extend(e);
-            }
-            ev.sort();
-            ev.dedup();
+            let mut ks = frames_of(&Py::from(keys))?;
+            ks.sort_by_key(|k| k.0);
+            let (mut prop, mut ev) = (Dict::new(), vec![]);
+            follow_keys(g, follow, &ks, None, &mut prop, &mut ev);
             let path = |k: &str| Py::List(vec![Py::from("manual"), Py::from(mid), Py::from(k)]);
             opl.push(pydict![("op", "set"), ("path", path("prop")), ("value", prop)]);
             opl.push(pydict![("op", "set"), ("path", path("ev")), ("value", ev.into_iter().map(Py::Int).collect::<Vec<_>>())]);
@@ -931,9 +1052,9 @@ mod tests {
         p.undo_correction("m3", 30, &mut Still).unwrap();
         let m3 = p.edits.get("manual").get("m3");
         assert_eq!(m3.get("keys").dumps(), r#"{"10": [20, 20, 10]}"#);
-        // still: no evidence, so it runs 12 blind frames (0.5 s at 24 fps) each way, then stops
-        assert_eq!(m3.get("prop").as_dict().unwrap().len(), 12 + 10);
-        assert_eq!(m3.get("pv"), &Py::Int(3));
+        // made again after 10 only (it had no path before): 12 blind frames (0.5 s at 24 fps), then it stops
+        assert_eq!(m3.get("prop").as_dict().unwrap().len(), 12);
+        assert_eq!(m3.get("pv"), &Py::Int(PROP_VERSION));
         assert!(p.undo_correction("m3", 10, &mut Still).unwrap_err().error.starts_with("that's the only place"));
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -973,7 +1094,7 @@ mod tests {
     fn refollow_only_old_covers() {
         let (d, mut p) = project();
         p.post_ops(&Py::parse(r#"{"ops": [{"op": "set", "path": ["manual", "m1"], "value": {"keys": {"10": [20, 20, 10]}}},
-                                          {"op": "set", "path": ["manual", "m2"], "value": {"keys": {"10": [20, 20, 10]}, "pv": 3}}]}"#).unwrap()).unwrap();
+                                          {"op": "set", "path": ["manual", "m2"], "value": {"keys": {"10": [20, 20, 10]}, "pv": 5}}]}"#).unwrap()).unwrap();
         let undo = p.undo.len();
         assert_eq!(p.refollow_covers(&mut Still).unwrap(), 1);
         assert_eq!(p.edits.get("manual").get("m1").get("prop").as_dict().unwrap().len(), 12 + 10); // 12 blind frames forward, 10 back to frame 0
@@ -981,6 +1102,68 @@ mod tests {
         assert_eq!(p.undo.len(), undo); // not an undo step
         assert_eq!(p.refollow_covers(&mut Still).unwrap(), 0);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    struct Drift; // everything moves 1 px right a frame
+    impl Follow for Drift {
+        fn flow_step(&mut self, from: i64, to: i64, c: [f64; 3]) -> Option<[f64; 3]> {
+            Some([c[0] + (to - from) as f64, c[1], c[2]])
+        }
+        fn face_evidence(&mut self, _: i64, _: [f64; 3], _: [f64; 3], _: i64) -> Option<[f64; 3]> {
+            None
+        }
+    }
+
+    fn frames(p: &Dict) -> Vec<i64> {
+        let mut f: Vec<i64> = p.iter().map(|(k, _)| k.parse().unwrap()).collect();
+        f.sort();
+        f
+    }
+
+    #[test]
+    fn keyframes_are_joined_by_flow_from_both_ends() {
+        let (d, mut p) = project();
+        let g = p.geometry().unwrap();
+        // flow from both agrees: the path is the flow, and meets both keyframes
+        let (b, _) = between(g, &mut Drift, 10, [20.0, 20.0, 10.0], 20, [30.0, 20.0, 10.0]);
+        assert_eq!(b.len(), 9);
+        assert!(b.iter().all(|(u, c)| (c[0] - (*u as f64 + 10.0)).abs() < 1e-9));
+        // and where it would need to bend: blended, forward counting most near the first
+        let (b, _) = between(g, &mut Drift, 10, [20.0, 20.0, 10.0], 20, [32.0, 20.0, 10.0]);
+        assert!((b[0].1[0] - 21.2).abs() < 1e-9 && (b[8].1[0] - 30.8).abs() < 1e-9);
+        // flow from each end far apart (a box that doesn't move, keyframes 14 px apart): straight across
+        assert!(between(g, &mut Still, 10, [20.0, 20.0, 10.0], 20, [30.0, 30.0, 10.0]).0.is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_keyframe_changes_the_path_only_as_far_as_its_neighbours() {
+        let (d, mut p) = project();
+        let g = p.geometry().unwrap();
+        let (mut prop, mut ev) = (Dict::new(), vec![]);
+        let mut keys = vec![(10, [20.0, 20.0, 10.0]), (20, [30.0, 20.0, 10.0])];
+        follow_keys(g, &mut Drift, &keys, None, &mut prop, &mut ev);
+        // back to frame 0, joined 11..19, then 12 blind frames on (0.5 s at 24 fps)
+        assert_eq!(frames(&prop), (0..10).chain(11..20).chain(21..33).collect::<Vec<_>>());
+        // a keyframe after the last: the tail after 20 is made again from it; nothing before 20 changes
+        prop.insert("5", Py::Str("mine".into()));
+        keys.push((25, [40.0, 20.0, 10.0]));
+        follow_keys(g, &mut Drift, &keys, Some(25), &mut prop, &mut ev);
+        assert_eq!(prop.get("5"), Some(&Py::Str("mine".into())));
+        assert_eq!(prop.get("22").and_then(|v| v.as_list()).map(|l| l[0].as_f64().unwrap()), Some(34.0)); // 32 forward, 37 back: 0.6 and 0.4 of each
+        assert_eq!(frames(&prop).into_iter().filter(|u| *u > 25).count(), 12);
+        // taken away again: back to one tail from 20
+        keys.pop();
+        follow_keys(g, &mut Drift, &keys, Some(25), &mut prop, &mut ev);
+        assert_eq!(prop.get("22").and_then(|v| v.as_list()).map(|l| l[0].as_f64().unwrap()), Some(32.0));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn cover_numbers_are_never_reused() {
+        let e = Py::parse(r#"{"manual": {"m2": {}}, "manual_next": 5}"#).unwrap();
+        assert_eq!(next_cover_number(&e), 6);
+        assert_eq!(next_cover_number(&Py::parse(r#"{"manual": {"m2": {}}}"#).unwrap()), 3);
     }
 
     #[test]

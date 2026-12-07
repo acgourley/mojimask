@@ -5,8 +5,18 @@
 //! Every change goes to that server, exactly as review.html sends it:
 //!   - plain edits as ops on paths (`/api/ops`: trims, cuts, manual covers, cover_style, light, palette, head_pose);
 //!   - who's who and what's a face as facts (`/api/facts`: face, show, emoji);
-//!   - covers placed or split by hand through the server's own rules (`/api/propagate`, `/api/split_cover`,
+//!   - covers placed or split by hand through the server's own rules (`/api/follow`, `/api/split_cover`,
 //!     `/api/undo_correction`).
+//!
+//! **Drawing a box** (the user's choice, 2026-12-07): with a box you made selected, the drag places THAT box on this
+//! frame; with none, it makes a new one. The picture says which (`view.draw_hint`). The box is chosen when you drag
+//! (a new one is selected at once, before it's followed), shows where you put it straight away, and its path is
+//! filled in after. Delete removes a box you made; a box the scan found is answered Not a face.
+//!
+//! **Keyframes:** every placement is a keyframe (mm_core::edits, "Keyframes"). A box on one of its keyframes is
+//! tagged on the picture with an × that deletes that keyframe (the box's only keyframe deletes the box); `,` and `.`
+//! (and the buttons beside the frame step) go to the selected box's previous and next keyframe, and the timeline
+//! marks them.
 //! Every reply is the server's new document (doc_reply): the store takes it as the truth, then fetches the draw
 //! records again (records.rs). Undo and redo are the server's history, shared with Decisions and People.
 //! (Switching to mm_core::edits::Project would mean stopping the project's Python server from writing at the same
@@ -43,6 +53,10 @@ pub struct Ui {
     pub error: String,
     /// the light estimate's /api/light status (ready, progress, error) and its per-frame scene colour
     pub light_status: Value,
+    /// boxes drawn and not saved yet, the number given to the last one, and the one being followed
+    pub pending: BTreeSet<String>,
+    pub last_cover: u64,
+    pub following: String,
     /// developer mode: what Export labels wrote
     pub labels: String,
     /// the timeline's columns, made once per revision of the edits
@@ -203,9 +217,20 @@ fn is_shown(doc: &Value, person: &str) -> bool {
     !ps.is_empty() && ps.iter().all(|p| shown.contains(p))
 }
 
+/// A box made by hand ("m3") that's no longer in the project, nor on its way into it.
+fn is_gone(doc: &Value, ui: &Ui, piece: &str) -> bool {
+    piece.starts_with('m') && doc["edits"]["manual"].get(base_of(piece)).is_none() && !ui.pending.contains(piece)
+}
+
 /// Keep the selection on the selected box's CURRENT person (giving it an emoji can make it a named person "@3").
 fn refresh_selected(doc: &Value, ui: &mut Ui) {
     let Some(piece) = ui.piece.clone() else { return };
+    if is_gone(doc, ui, &piece) {
+        // a box you made, deleted or undone
+        ui.piece = None;
+        ui.person = None;
+        return;
+    }
     for f in doc["resolved"].as_array().into_iter().flatten() {
         for x in f.as_array().into_iter().flatten() {
             if idstr(&x[5]) == piece {
@@ -281,8 +306,9 @@ fn make_view(sh: &Shared, doc: &Value, ui: &Ui, decs: &[Value], palettes: &Value
             String::new()
         };
         let manual = edits["manual"].get(piece.as_str()).is_some();
+        let key = manual && edits["manual"][piece.as_str()]["keys"].get(t.to_string()).is_some();
         boxes.push(json!({"tid": tid, "piece": piece, "x": cx, "y": cy, "s": s * scale, "kind": kind, "shown": shown_p,
-                          "sel": sel, "same": same, "label": label, "hidden": false, "manual": manual,
+                          "sel": sel, "same": same, "label": label, "hidden": false, "manual": manual, "key": key,
                           "emoji": emoji_for(tid, edits, palettes)}));
     }
     for (tid, cx, cy, s, kind, piece) in hidden_at(doc, t) {
@@ -367,7 +393,22 @@ fn make_view(sh: &Shared, doc: &Value, ui: &Ui, decs: &[Value], palettes: &Value
                        "tips": {"enabled": tip(tx, "enabled"), "light_colour": tip(tx, "light_colour"), "grain": tip(tx, "grain")}});
     let depth = if ui.depth_view { ui.depth.get(&t).cloned().unwrap_or(Value::Null) } else { Value::Null };
     let pose = if ui.pose_view { ui.pose.get(&t).cloned().unwrap_or(Value::Null) } else { Value::Null };
+    // what a drag on the picture will do, when it won't make a new box
+    let draw_hint = match &sel_piece {
+        Some(p) if (edits["manual"].get(p).is_some() || ui.pending.contains(p)) && !is_hidden_piece(edits, p) => {
+            let key = if ui.following == *p || ui.pending.contains(p) { "edit.draw.following" }
+                      else if rs.iter().any(|r| r.5 == *p) { "edit.draw.moves" }
+                      else { "edit.draw.places" };
+            tx.t(key, &v(&[("piece", p.clone())]))
+        }
+        _ => String::new(),
+    };
+    // the selected box's keyframes: the timeline's marks, and where , and . go
+    let kf = sel_piece.as_deref().map(|p| key_frames(edits, p)).unwrap_or_default();
+    let keyframes = json!({"frames": kf, "prev": kf.iter().rev().find(|k| **k < t), "next": kf.iter().find(|k| **k > t),
+                           "here": kf.contains(&t)});
     json!({
+        "draw_hint": draw_hint, "keyframes": keyframes,
         "t": t, "n": n, "fps": fps, "scale": scale, "photo": photo, "w": doc["w"], "h": doc["h"],
         "boxes": boxes, "style": style, "styles": styles, "view": if ui.boxes { "boxes" } else { "covers" },
         "depth_view": ui.depth_view, "pose_view": ui.pose_view, "depth_on": doc["depth"].as_bool().unwrap_or(false),
@@ -377,6 +418,13 @@ fn make_view(sh: &Shared, doc: &Value, ui: &Ui, decs: &[Value], palettes: &Value
         "pose": pose, "error": ui.error, "dev": sh.dev(), "labels": ui.labels,
         "portrait": style == "portrait", "portrait_pic": format!("{base}/api/portrait?k={}", edits["portrait"].as_str().unwrap_or("")),
     })
+}
+
+/// The frames of hand-made cover `piece`'s keyframes, in order (none for a box the scan found).
+fn key_frames(edits: &Value, piece: &str) -> Vec<usize> {
+    let mut k: Vec<usize> = edits["manual"][piece]["keys"].as_object().into_iter().flatten().filter_map(|(x, _)| x.parse().ok()).collect();
+    k.sort();
+    k
 }
 
 /// The timeline: per column (up to 200), its busiest frame's boxes by kind, detected first (review.html drawTimeline).
@@ -480,7 +528,7 @@ fn selection(sh: &Shared, doc: &Value, decs: &[Value], palettes: &Value, piece: 
     let corr = if man.is_some() {
         json!({"times": keys.iter().map(|f| json!({"t": f, "text": tx.t("unit.s", &v(&[("n", fmt1(*f as f64 / fps))]))})).collect::<Vec<_>>(),
                "prefix": tx.t("edit.corr.set_at", &v(&[("times", "")])),
-               "can_undo": here && keys.len() > 1, "first": here && keys.len() == 1})
+               "can_undo": here, "first": here && keys.len() == 1})
     } else { Value::Null };
     // the decision records behind the box
     let b = base_of(piece);
@@ -647,9 +695,10 @@ fn cur_t(sh: &Shared) -> usize {
 pub const HELP: &[(&str, &str)] = &[
     ("editor_click", "{x, y}: click at video px: select the cover there (smallest first), or a hidden box, or nothing"),
     ("editor_select", "{piece}: select a box by its track piece (null: none)"),
-    ("editor_draw", "{x0, y0, x1, y1}: drag out a box (video px): corrects the selected hand-made cover here, else adds one"),
+    ("editor_draw", "{x0, y0, x1, y1}: drag out a box (video px): places the selected hand-made cover here, else adds one"),
     ("editor_move", "{piece, dx, dy}: move a hand-made cover on the shown frame by (dx, dy) video px (its placement here)"),
-    ("editor_act", "{what}: notface | restore | split | trim_start | trim_end | restore_length | undo_correction | emoji | toggle_show"),
+    ("editor_act", "{what, piece?}: notface | restore | delete (a box you made) | split | trim_start | trim_end | restore_length | undo_correction (delete the keyframe here; the only one: the box) | emoji | toggle_show. piece: select it first"),
+    ("editor_keyframe", "{d}: go to the selected box's previous (-1) or next (1) keyframe"),
     ("editor_emoji", "{text}: give the selected box's person the first emoji in text (one outside the preset moves to Custom)"),
     ("editor_style", "{style}: emoji | blur | pixelate | solid | portrait | orb (the edits' cover_style; orb: developer only)"),
     ("editor_toggle", "{what}: view (V) | depth (D) | pose (B) | keys (?)"),
@@ -663,7 +712,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("editor_head_pose", "{on}: tilt & turn emoji with the head"),
     ("editor_portrait", "{path}: Portrait style's photo (a PNG with its background removed)"),
     ("editor_export_labels", "developer mode: write clean face / not-face labels for training (review_server export_labels)"),
-    ("editor_key", "{key, shift?}: a key on the Editor: Left Right (shift: 10) Space V D B Escape Delete S R [ ] K E U ?"),
+    ("editor_key", "{key, shift?}: a key on the Editor: Left Right (shift: 10) Space V D B Escape Delete S R [ ] K , . E U ?"),
 ];
 
 pub fn dispatch(sh: &Arc<Shared>, cmd: &str, a: &Value) -> Result<Value> {
@@ -683,7 +732,13 @@ pub fn dispatch(sh: &Arc<Shared>, cmd: &str, a: &Value) -> Result<Value> {
             draw_box(sh, x0, y0, x1, y1)
         }
         "editor_move" => move_manual(sh, s("piece").ok_or_else(|| anyhow!("editor_move: missing 'piece'"))?, num("dx")?, num("dy")?),
-        "editor_act" => act(sh, &s("what").ok_or_else(|| anyhow!("editor_act: missing 'what'"))?),
+        "editor_act" => {
+            if let Some(p) = s("piece") {
+                select(sh, Some(p)); // (the × on a box's keyframe tag: that box, selected or not)
+            }
+            act(sh, &s("what").ok_or_else(|| anyhow!("editor_act: missing 'what'"))?)
+        }
+        "editor_keyframe" => keyframe_step(sh, num("d")? as i64),
         "editor_emoji" => {
             let e = first_emoji(&s("text").unwrap_or_default()).ok_or_else(|| anyhow!("editor_emoji: no emoji in 'text'"))?;
             act(sh, &format!("emoji {e}"))
@@ -918,77 +973,88 @@ fn click(sh: &Arc<Shared>, x: f64, y: f64) {
     rebuild(sh);
 }
 
-/// A box dragged out on the frame (review.html mouseup): it corrects the selected hand-made cover on this frame, else
-/// it's a new cover; either way the server follows it from here (propagate).
+/// A box dragged out on the frame: it places the selected box you made on this frame, else it's a new box.
 fn draw_box(sh: &Arc<Shared>, x0: f64, y0: f64, x1: f64, y1: f64) -> Result<Value> {
     let t = cur_t(sh);
-    let scale = sh.lib.lock().unwrap().doc["scale"].as_f64().unwrap_or(1.25);
-    let s = (x1 - x0).abs().max((y1 - y0).abs()) / scale;
-    let c = [(x0 + x1) / 2.0, (y0 + y1) / 2.0, s.max(6.0)];
-    place(sh, t, c);
-    Ok(json!({"t": t, "c": c}))
+    let (c, id) = {
+        let mut guard = sh.lib.lock().unwrap();
+        let l = &mut *guard;
+        if l.pid.is_empty() {
+            bail!("no project open");
+        }
+        let scale = l.doc["scale"].as_f64().unwrap_or(1.25);
+        let s = (x1 - x0).abs().max((y1 - y0).abs()) / scale;
+        let edits = &l.doc["edits"];
+        let selected = l.ed.piece.clone()
+            .filter(|p| (edits["manual"].get(p).is_some() || l.ed.pending.contains(p)) && !is_hidden_piece(edits, p));
+        let id = selected.unwrap_or_else(|| {
+            let top = edits["manual"].as_object().into_iter().flatten().filter_map(|(k, _)| k.strip_prefix('m')?.parse::<u64>().ok()).max().unwrap_or(0);
+            let n = top.max(edits["manual_next"].as_u64().unwrap_or(0)).max(l.ed.last_cover) + 1;
+            l.ed.last_cover = n;
+            let id = format!("m{n}");
+            l.ed.pending.insert(id.clone());
+            l.ed.piece = Some(id.clone());
+            l.ed.person = Some(id.clone());
+            id
+        });
+        ([(x0 + x1) / 2.0, (y0 + y1) / 2.0, s.max(6.0)], id)
+    };
+    rebuild(sh);
+    place(sh, id.clone(), t, c);
+    Ok(json!({"t": t, "c": c, "piece": id}))
 }
 
-fn place(sh: &Arc<Shared>, t: usize, c: [f64; 3]) {
+/// Your placement of cover `id` on frame t: saved (one undo step), then followed from there.
+fn place(sh: &Arc<Shared>, id: String, t: usize, c: [f64; 3]) {
     work(sh, "place", move |sh| {
-        let (sel, manual) = {
+        let (manual, trim) = {
             let l = sh.lib.lock().unwrap();
-            let sel = l.ed.piece.clone();
-            let manual = l.doc["edits"]["manual"].clone();
-            (sel, manual)
+            (l.doc["edits"]["manual"].clone(), l.doc["edits"]["trims"][id.as_str()].clone())
         };
-        let pr = call(sh, |e, pid| e.propagate(pid, &json!({"t": t, "c": c})))?;
-        let (prop, ev) = (pr["prop"].clone(), pr["ev"].clone());
-        match sel.filter(|p| manual.get(p.as_str()).is_some()) {
-            Some(id) => {
-                // setKey: this placement, and the frames it now follows replace what the cover had there
-                let mut m = manual[id.as_str()].clone();
-                m["keys"][t.to_string()] = json!(c);
-                let ts: Vec<i64> = prop.as_object().into_iter().flatten().filter_map(|(k, _)| k.parse().ok()).collect();
-                let mut evs: BTreeSet<i64> = m["ev"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
-                if let (Some(lo), Some(hi)) = (ts.iter().min(), ts.iter().max()) {
-                    if let Some(o) = m["prop"].as_object_mut() {
-                        o.retain(|k, _| k.parse::<i64>().map_or(true, |k| k < *lo || k > *hi));
-                    }
-                    evs.retain(|u| u < lo || u > hi);
-                }
-                if !m["prop"].is_object() {
-                    m["prop"] = json!({});
-                }
-                for (k, x) in prop.as_object().into_iter().flatten() {
-                    m["prop"][k.as_str()] = x.clone();
-                }
-                for u in ev.as_array().into_iter().flatten().filter_map(Value::as_i64) {
-                    evs.insert(u);
-                }
-                m["ev"] = json!(evs.into_iter().collect::<Vec<_>>());
-                ops(sh, vec![json!({"op": "set", "path": ["manual", id], "value": m})], "correct a cover")
-            }
-            None => {
-                // addManual: a new cover m<n+1>
-                let next = manual.as_object().into_iter().flatten().filter_map(|(k, _)| k.strip_prefix('m')?.parse::<u64>().ok()).max().unwrap_or(0) + 1;
-                let id = format!("m{next}");
-                let mut m = json!({"keys": {t.to_string(): c}, "prop": prop, "ev": if ev.is_array() { ev } else { json!([]) }});
-                if let Some(pv) = pr.get("pv") {
-                    m["pv"] = pv.clone();
-                }
-                ops(sh, vec![json!({"op": "set", "path": ["manual", id.clone()], "value": m})], "add a cover")?;
-                let mut l = sh.lib.lock().unwrap();
-                l.ed.piece = Some(id.clone());
-                l.ed.person = Some(id);
-                Ok(())
+        let new = manual.get(id.as_str()).is_none();
+        let mut m = if new { json!({"keys": {}, "prop": {}, "ev": []}) } else { manual[id.as_str()].clone() };
+        m["keys"][t.to_string()] = json!(c);
+        if let Some(prop) = m["prop"].as_object_mut() {
+            prop.remove(&t.to_string());
+        }
+        // half of a split box: a placement past its end moves the end (it used to be dropped without a word)
+        if let Some(from) = m["from"].as_u64() {
+            m["from"] = json!(from.min(t as u64));
+        }
+        if let Some(to) = m["to"].as_u64() {
+            m["to"] = json!(to.max(t as u64));
+        }
+        let mut o = vec![json!({"op": "set", "path": ["manual", id.clone()], "value": m})];
+        if let Some(n) = id.strip_prefix('m').and_then(|n| n.parse::<u64>().ok()).filter(|_| new) {
+            o.push(json!({"op": "set", "path": ["manual_next"], "value": n}));
+        }
+        // nor does a start or end you set hide where you've now put it
+        if let (Some(a), Some(b)) = (trim[0].as_u64(), trim[1].as_u64()) {
+            if !(a..=b).contains(&(t as u64)) {
+                o.push(json!({"op": "set", "path": ["trims", id.clone()], "value": [a.min(t as u64), b.max(t as u64)]}));
             }
         }
+        sh.lib.lock().unwrap().ed.following = id.clone();
+        let saved = ops(sh, o, if new { "add a cover" } else { "correct a cover" });
+        sh.lib.lock().unwrap().ed.pending.remove(&id);
+        let followed = saved.and_then(|_| call(sh, |e, pid| e.follow(pid, &json!({"piece": id, "t": t}))));
+        sh.lib.lock().unwrap().ed.following.clear();
+        took(sh, &followed.map_err(|e| anyhow!("{}", sh.text.t("edit.err.place", &v(&[("error", format!("{e:#}"))]))))?);
+        Ok(())
     });
 }
 
-/// Drag a hand-made cover: its placement on this frame moves (same size), and it's followed from there.
+/// Drag a box you made: its placement on this frame moves (same size), and it's followed from there.
 fn move_manual(sh: &Arc<Shared>, piece: String, dx: f64, dy: f64) -> Result<Value> {
     let t = cur_t(sh);
     let (c, manual) = {
         let l = sh.lib.lock().unwrap();
+        let m = &l.doc["edits"]["manual"][piece.as_str()];
+        // its size is your keyframe's here, else its path's: the drawn box is smoothed and enlarged, and taking
+        // that size made a box grow a little every time it was moved
+        let own = [&m["keys"], &m["prop"]].iter().find_map(|d| d[t.to_string()].as_array().and_then(|a| a.get(2)?.as_f64()));
         let b = resolved_at(&l.doc, t).into_iter().find(|b| b.5 == piece);
-        (b.map(|b| [b.1 + dx, b.2 + dy, b.3]), l.doc["edits"]["manual"].get(piece.as_str()).is_some())
+        (b.map(|b| [b.1 + dx, b.2 + dy, own.unwrap_or(b.3)]), m.is_object())
     };
     let c = c.ok_or_else(|| anyhow!("no box {piece} on frame {t}"))?;
     if !manual {
@@ -997,9 +1063,9 @@ fn move_manual(sh: &Arc<Shared>, piece: String, dx: f64, dy: f64) -> Result<Valu
     {
         let mut l = sh.lib.lock().unwrap();
         l.ed.piece = Some(piece.clone());
-        l.ed.person = Some(piece);
+        l.ed.person = Some(piece.clone());
     }
-    place(sh, t, c);
+    place(sh, piece, t, c);
     Ok(json!({"t": t, "c": c}))
 }
 
@@ -1020,16 +1086,39 @@ fn act(sh: &Arc<Shared>, what: &str) -> Result<Value> {
         };
         let edits = &doc["edits"];
         let n = doc["n"].as_u64().unwrap_or(1) as usize;
+        // a box you made is removed, not answered
+        let made = edits["manual"].get(piece.as_str()).is_some();
+        let what = if made && what == "flip" { "delete".to_string() } else { what };
         match what.as_str() {
+            "delete" => {
+                if !made {
+                    return Ok(());
+                }
+                let mut o = vec![json!({"op": "del", "path": ["manual", piece.clone()]})];
+                if edits["trims"].get(piece.as_str()).is_some() {
+                    o.push(json!({"op": "del", "path": ["trims", piece.clone()]}));
+                }
+                ops(sh, o, "delete a box")
+            }
             "trim_start" | "trim_end" => {
                 let r = edits["trims"][piece.as_str()].as_array().map(|a| (a[0].as_u64().unwrap_or(0) as usize, a[1].as_u64().unwrap_or(0) as usize)).unwrap_or((0, n - 1));
-                let v = if what == "trim_start" { (t, r.1) } else { (r.0, t) };
+                // a start after the old end (or an end before the old start) replaces it: the box never vanishes
+                let v = if what == "trim_start" { (t, if t > r.1 { n - 1 } else { r.1 }) } else { (if t < r.0 { 0 } else { r.0 }, t) };
                 ops(sh, vec![json!({"op": "set", "path": ["trims", piece], "value": [v.0, v.1]})], "trim")
             }
             "restore_length" => ops(sh, vec![json!({"op": "del", "path": ["trims", piece]})], "restore length"),
             "undo_correction" => {
+                let keys = edits["manual"][piece.as_str()]["keys"].as_object().map(|o| o.len()).unwrap_or(0);
                 if edits["manual"][piece.as_str()]["keys"].get(t.to_string()).is_none() {
                     return Ok(());
+                }
+                if keys == 1 {
+                    // its only keyframe: nothing left to follow, so the box goes
+                    let mut o = vec![json!({"op": "del", "path": ["manual", piece.clone()]})];
+                    if edits["trims"].get(piece.as_str()).is_some() {
+                        o.push(json!({"op": "del", "path": ["trims", piece.clone()]}));
+                    }
+                    return ops(sh, o, "delete a box");
                 }
                 let r = call(sh, |c, pid| c.undo_correction(pid, &json!({"piece": piece, "t": t})))?;
                 took(sh, &r);
@@ -1108,10 +1197,26 @@ fn key(sh: &Arc<Shared>, k: &str, shift: bool) -> Result<Value> {
         "[" => act(sh, "trim_start"),
         "]" => act(sh, "trim_end"),
         "k" | "K" => act(sh, "undo_correction"),
+        "," | "<" => keyframe_step(sh, -1),
+        "." | ">" => keyframe_step(sh, 1),
         "e" | "E" => act(sh, "emoji"),
         "u" | "U" => act(sh, "toggle_show"),
         "r" | "R" => why(sh),
         _ => Ok(json!(null)),
+    }
+}
+
+/// , and .: the selected box's previous or next keyframe.
+fn keyframe_step(sh: &Arc<Shared>, d: i64) -> Result<Value> {
+    let t = cur_t(sh);
+    let to = {
+        let l = sh.lib.lock().unwrap();
+        let kf = l.ed.piece.as_deref().map(|p| key_frames(&l.doc["edits"], p)).unwrap_or_default();
+        if d < 0 { kf.into_iter().rev().find(|k| *k < t) } else { kf.into_iter().find(|k| *k > t) }
+    };
+    match to {
+        Some(k) => crate::commands::dispatch(sh, "seek", &json!({"t": k})),
+        None => Ok(json!(null)),
     }
 }
 

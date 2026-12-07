@@ -393,7 +393,9 @@ pub fn resolve(auto: &[Track], edits: &Py, mats: &[M23], n: usize, links: &HashM
         }
     }
     if let Some(manual) = edits.get("manual").as_dict() {
-        for (mid, m) in manual.iter() {
+        // newest first: of two boxes you drew over each other, the newer one is drawn (a box just drawn over an
+        // older one used to be the one hidden)
+        for (mid, m) in manual.iter().collect::<Vec<_>>().into_iter().rev() {
             if deleted.contains(mid) {
                 continue;
             }

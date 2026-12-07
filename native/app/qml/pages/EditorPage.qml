@@ -59,7 +59,7 @@ Rectangle {
     Shortcut { enabled: page.keysOn && page.proj; sequence: "Shift+Right"; onActivated: page.key("Right", true) }
     Shortcut { enabled: page.keysOn && page.proj; sequence: "Shift+Left"; onActivated: page.key("Left", true) }
     Repeater {
-        model: ["V", "D", "B", "Escape", "Delete", "Backspace", "S", "R", "[", "]", "K", "E", "U", "?", "Shift+?"]
+        model: ["V", "D", "B", "Escape", "Delete", "Backspace", "S", "R", "[", "]", "K", ",", ".", "E", "U", "?", "Shift+?"]
         delegate: Item {
             required property string modelData
             Shortcut { enabled: page.keysOn && page.proj; sequence: modelData; onActivated: page.key(modelData === "Shift+?" ? "?" : modelData) }
@@ -343,6 +343,7 @@ Rectangle {
                             return ""
                         }
                         onPressed: (m) => {
+                            if (page.ed.playing) store.call("pause")    // the box goes on the frame you pressed on
                             a = Qt.point(m.x / video.k, m.y / video.k)
                             moving = false
                             movePiece = hitManual(a.x, a.y)
@@ -369,6 +370,56 @@ Rectangle {
                             if (!moving) return store.call("editor_click", { x: a.x, y: a.y })
                             if (movePiece) store.call("editor_move", { piece: movePiece, dx: b.x - a.x, dy: b.y - a.y })
                             else store.call("editor_draw", { x0: a.x, y0: a.y, x1: b.x, y1: b.y })
+                        }
+                    }
+
+                    // a hand-made box on one of its keyframes: a diamond under it; selected, "◆ Keyframe ×" (× deletes it)
+                    Repeater {
+                        model: page.proj ? (page.vw.boxes || []).length : 0
+                        delegate: Rectangle {
+                            id: kt
+                            required property int index
+                            readonly property var b: page.vw.boxes[index] || ({ x: 0, y: 0, s: 0 })
+                            readonly property bool last: (page.vw.keyframes && b.sel) ? page.vw.keyframes.frames.length === 1 : false
+                            objectName: "keyframe-tag-" + b.piece
+                            visible: b.key === true && !b.hidden
+                            x: (b.x - b.s / 2) * video.k
+                            y: (b.y + b.s / 2) * video.k + 3
+                            width: b.sel ? ktRow.implicitWidth + 10 : 20; height: 20; radius: 10
+                            color: b.sel ? Theme.manual : "#CC000000"
+                            border.color: Theme.manual
+                            MouseArea {  // a diamond: selects its box
+                                anchors.fill: parent; enabled: !kt.b.sel; cursorShape: Qt.PointingHandCursor
+                                hoverEnabled: true; ToolTip.visible: containsMouse && !kt.b.sel; ToolTip.delay: 500; ToolTip.text: T.t("edit.box.keyframe_tip")
+                                onClicked: store.call("editor_select", { piece: kt.b.piece })
+                            }
+                            Row {
+                                id: ktRow
+                                x: kt.b.sel ? 7 : 6; anchors.verticalCenter: parent.verticalCenter
+                                spacing: 5
+                                Rectangle { width: 7; height: 7; rotation: 45; anchors.verticalCenter: parent.verticalCenter; color: kt.b.sel ? Theme.ink : Theme.manual }
+                                Text {
+                                    visible: kt.b.sel
+                                    text: T.t("edit.box.keyframe"); anchors.verticalCenter: parent.verticalCenter
+                                    font.family: Theme.body; font.pixelSize: 11; font.weight: Font.DemiBold; color: kt.b.sel ? Theme.ink : "#FFFFFF"
+                                    MouseArea { anchors.fill: parent; hoverEnabled: true; ToolTip.visible: containsMouse; ToolTip.delay: 500; ToolTip.text: T.t("edit.box.keyframe_tip")
+                                                onClicked: store.call("editor_select", { piece: kt.b.piece }) }
+                                }
+                                Item {
+                                    visible: kt.b.sel
+                                    objectName: "keyframe-delete-" + kt.b.piece
+                                    width: 14; height: 14; anchors.verticalCenter: parent.verticalCenter
+                                    Icon { anchors.centerIn: parent; name: "x"; size: 12; color: kdel.containsMouse ? Theme.bad : (kt.b.sel ? Theme.ink : "#FFFFFF") }
+                                    MouseArea {
+                                        id: kdel
+                                        anchors.fill: parent; anchors.margins: -3
+                                        hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        ToolTip.visible: containsMouse; ToolTip.delay: 300
+                                        ToolTip.text: kt.last ? T.t("edit.box.keyframe_last_tip") : T.t("edit.box.keyframe_del_tip")
+                                        onClicked: store.call("editor_act", { what: "undo_correction", piece: kt.b.piece })
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -410,6 +461,19 @@ Rectangle {
                     }
                 }
 
+                // what a drag will do, when it moves a box rather than making one
+                Rectangle {
+                    objectName: "draw-hint"
+                    visible: page.proj && (page.vw.draw_hint || "") !== ""
+                    anchors.top: parent.top
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.topMargin: 10
+                    width: hintText.implicitWidth + 20; height: 26; radius: 13
+                    color: "#CC000000"
+                    border.color: Theme.manual
+                    Text { id: hintText; anchors.centerIn: parent; text: page.vw.draw_hint || ""; font.family: Theme.body; font.pixelSize: 12; color: "#FFFFFF" }
+                }
+
                 Text {
                     objectName: "render-error"
                     visible: video.renderError.length > 0
@@ -447,6 +511,21 @@ Rectangle {
                 Row {
                     MmButton { objectName: "step-back"; variant: "icon"; implicitWidth: 24; implicitHeight: 28; iconName: "chevron-left"; iconSize: 18; tip: T.t("edit.back_frame"); enabled: page.vid.ready; onClicked: store.call("step", { d: -1 }) }
                     MmButton { objectName: "step-forward"; variant: "icon"; implicitWidth: 24; implicitHeight: 28; iconName: "chevron-right"; iconSize: 18; tip: T.t("edit.forward_frame"); enabled: page.vid.ready; onClicked: store.call("step", { d: 1 }) }
+                }
+                // the selected hand-made box's keyframes: back, here?, on
+                Row {
+                    objectName: "keyframe-nav"
+                    readonly property var kf: page.vw.keyframes || ({ frames: [] })
+                    visible: page.proj && (kf.frames || []).length > 0
+                    spacing: 2
+                    MmButton { objectName: "keyframe-prev"; variant: "icon"; implicitWidth: 22; implicitHeight: 28; iconName: "chevron-left"; iconSize: 16; tip: T.t("edit.prev_key"); enabled: parent.kf.prev !== null && parent.kf.prev !== undefined; onClicked: store.call("editor_keyframe", { d: -1 }) }
+                    Rectangle {
+                        objectName: "keyframe-here"
+                        width: 10; height: 10; rotation: 45; anchors.verticalCenter: parent.verticalCenter
+                        color: parent.kf.here ? Theme.manual : "transparent"
+                        border.color: Theme.manual; border.width: 1.5
+                    }
+                    MmButton { objectName: "keyframe-next"; variant: "icon"; implicitWidth: 22; implicitHeight: 28; iconName: "chevron-right"; iconSize: 16; tip: T.t("edit.next_key"); enabled: parent.kf.next !== null && parent.kf.next !== undefined; onClicked: store.call("editor_keyframe", { d: 1 }) }
                 }
                 Text {
                     objectName: "frame-label"
@@ -505,6 +584,8 @@ Rectangle {
                     readonly property var cols: page.vw.timeline ? page.vw.timeline.cols : []
                     readonly property int tmax: page.vw.timeline ? page.vw.timeline.max : 4
                     readonly property int cur: page.vw.t || 0
+                    readonly property var kf: page.vw.keyframes ? page.vw.keyframes.frames : []
+                    onKfChanged: requestPaint()
                     onColsChanged: requestPaint()
                     onCurChanged: requestPaint()
                     onWidthChanged: requestPaint()
@@ -520,6 +601,12 @@ Rectangle {
                             g.fillRect(i * cw + gap / 2, H - pad - (k + 1) * bh + gap / 2, Math.max(1, cw - gap), Math.max(1, bh - gap))
                         }
                         g.fillStyle = "#FFD23F"; g.fillRect((cur + 0.5) * (W / n) - 1, 0, 2, H)
+                        // the selected box's keyframes: diamonds along the top
+                        g.fillStyle = "#29B6F6"
+                        for (const f of kf) {
+                            const x = (f + 0.5) * (W / n)
+                            g.beginPath(); g.moveTo(x, 0); g.lineTo(x + 4, 4); g.lineTo(x, 8); g.lineTo(x - 4, 4); g.closePath(); g.fill()
+                        }
                     }
                     MouseArea {
                         anchors.fill: parent
@@ -804,7 +891,7 @@ Rectangle {
                             Repeater {
                                 model: [["← →", "edit.keys.frame"], ["⇧← →", "±10"], ["Space", "edit.keys.play"], ["edit.keys.drag", "edit.keys.drag_what"],
                                         ["edit.keys.click", "edit.keys.click_what"], ["Del", "edit.keys.del"], ["S", "edit.keys.split"], ["R", "edit.keys.why"],
-                                        ["[ ]", "edit.keys.trim"], ["K", "edit.keys.undo_correction"], ["E", "edit.keys.emoji"], ["U", "edit.keys.show"],
+                                        ["[ ]", "edit.keys.trim"], ["K", "edit.keys.undo_correction"], [", .", "edit.keys.keyframe"], ["E", "edit.keys.emoji"], ["U", "edit.keys.show"],
                                         ["V", "edit.keys.view"], ["B", "edit.keys.pose"], ["D", "edit.keys.depth"], ["Esc", "edit.keys.deselect"],
                                         ["⌘Z", "edit.keys.undo"], ["⇧⌘Z", "edit.keys.redo"]]
                                 delegate: Text {
@@ -849,7 +936,9 @@ Rectangle {
                 text: (s.hidden ? "" : "<font size='5'>" + s.emoji + "</font> ") + "<b>" + s.who + "</b> · " + s.box + (s.by_hand ? " " + s.by_hand : "") + " · " + s.span
                 font.family: Theme.body; font.pixelSize: 13; color: Theme.text
             }
+            MmButton { objectName: "sel-delete"; visible: s.manual; small: true; text: T.t("edit.sel.delete"); tip: T.t("edit.sel.delete_tip"); onClicked: store.call("editor_act", { what: "delete" }) }
             RowLayout {
+                visible: !s.manual || s.hidden
                 spacing: 6
                 SegTabs {
                     objectName: "sel-face"
@@ -860,7 +949,7 @@ Rectangle {
                     accentOn: true
                     onPicked: (k) => store.call("editor_act", { what: k === "face" ? "restore" : "notface" })
                 }
-                Text { text: T.t("edit.sel.del_flips"); font.family: Theme.body; font.pixelSize: 11; color: Theme.dim }
+                Text { visible: !s.manual; text: T.t("edit.sel.del_flips"); font.family: Theme.body; font.pixelSize: 11; color: Theme.dim }
             }
             Text { visible: s.hidden; text: s.no_emoji; wrapMode: Text.WordWrap; Layout.fillWidth: true; font.family: Theme.body; font.pixelSize: 13; color: Theme.dim }
             Flow {

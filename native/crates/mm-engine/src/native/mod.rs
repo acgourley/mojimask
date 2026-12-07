@@ -964,6 +964,10 @@ impl Client {
     pub fn undo_correction(&self, pid: &str, body: &Value) -> Result<Value> {
         self.post(&format!("/p/{pid}/api/undo_correction"), body)
     }
+    /// {piece, t}: follow a cover from your placement on frame t
+    pub fn follow(&self, pid: &str, body: &Value) -> Result<Value> {
+        self.post(&format!("/p/{pid}/api/follow"), body)
+    }
     /// {piece, t}
     pub fn split_cover(&self, pid: &str, body: &Value) -> Result<Value> {
         self.post(&format!("/p/{pid}/api/split_cover"), body)
