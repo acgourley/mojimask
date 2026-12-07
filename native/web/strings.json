@@ -289,6 +289,7 @@
   "edit.draw.moves": "Drawing moves box {piece} · Esc to draw a new one",
   "edit.draw.places": "Drawing places box {piece} on this frame too · Esc to draw a new one",
   "edit.draw.following": "Following box {piece}…",
+  "edit.draw.takes_over": "Drawing fixes box {piece} from this frame · Esc to draw a new one",
   "edit.sel.their_face": "Their face",
   "edit.sel.their_face_tip": "Covered with {who}'s emoji",
   "edit.sel.not_face": "Not a face",

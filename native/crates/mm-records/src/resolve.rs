@@ -10,6 +10,11 @@
 //!   someone. not_face {piece: why} / not_real [pieces]: like deleted they get no cover; unlike deleted they keep
 //!   their place in the person's group. Automatic links first; the user's own merges override them; named People
 //!   (explicit piece lists) override both: their pieces resolve to the person's stable id "@<pid>".
+//! - **A box you drew over the scan's** (edits.manual[id].over: the scan pieces it takes over, set when you drag
+//!   with a scan box selected or over one): from your box's first followed frame to its last (not the held frames
+//!   past them) those pieces get no box, and yours is drawn. Without it the scan's box, detected that frame, won
+//!   every frame but your keyframes and a fix through a fast pan showed on those frames only (jazz, 2026-12-07).
+//!   Your box hands back by itself where it ends: following stops once a scan box has been on it for 3 frames.
 //! - **One box per person** (`_dedupe`), the one with the freshest evidence (frames since its own detection, or
 //!   since your keyframe or a face it snapped to) -- not "a cover always wins": a cover followed from one answer slid
 //!   off a spinning child onto the furniture and was drawn instead of her detected face. Ties: your keyframe, a
@@ -392,6 +397,7 @@ pub fn resolve(auto: &[Track], edits: &Py, mats: &[M23], n: usize, links: &HashM
             }
         }
     }
+    let mut taken: Vec<(i64, i64, Vec<String>)> = vec![]; // (from, to, scan pieces) a box you drew takes over
     if let Some(manual) = edits.get("manual").as_dict() {
         // newest first: of two boxes you drew over each other, the newer one is drawn (a box just drawn over an
         // older one used to be the one hidden)
@@ -407,6 +413,14 @@ pub fn resolve(auto: &[Track], edits: &Py, mats: &[M23], n: usize, links: &HashM
                 seen.extend(ev.iter().filter_map(|x| num(x).map(|f| f as i64)));
             }
             let seen: Vec<i64> = seen.into_iter().collect();
+            let over = strs(m.get("over"));
+            if !over.is_empty() {
+                let mut placed: Vec<i64> = keys.iter().copied().collect();
+                placed.extend(m.get("prop").as_dict().into_iter().flat_map(|d| d.keys().filter_map(|k| k.trim().parse::<i64>().ok())));
+                if let (Some(a), Some(b)) = (placed.iter().min(), placed.iter().max()) {
+                    taken.push(((*a as f64).max(lo) as i64, (*b as f64).min(hi) as i64, over));
+                }
+            }
             let boxes = mm_core::edits::manual_boxes(m, mats, ni, mm_core::edits::MANUAL_HOLD).map_err(|e| anyhow!("manual cover {mid}: {e:?}"))?;
             for (t, c) in boxes {
                 if lo <= t as f64 && t as f64 <= hi && (0..ni).contains(&t) {
@@ -420,6 +434,11 @@ pub fn resolve(auto: &[Track], edits: &Py, mats: &[M23], n: usize, links: &HashM
                     });
                 }
             }
+        }
+    }
+    for (a, b, over) in &taken {
+        for t in (*a).max(0)..=(*b).min(ni - 1) {
+            per[t as usize].retain(|x| !over.contains(&x.piece));
         }
     }
     let mut out: Vec<Vec<Item>> = per

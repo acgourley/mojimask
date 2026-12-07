@@ -644,6 +644,26 @@ impl Project {
         let label = body.get("label").as_str().unwrap_or("").to_string();
         let undoable = body.as_dict().and_then(|d| d.get("undoable")).map(Py::truthy).unwrap_or(true);
         self.apply_ops(&keep, &label, undoable)?; // bookkeeping (edits.result) isn't undoable
+        // facts that go with the change (a box you drew that is someone's: "same"), on the same undo step
+        let facts = body.get("facts").as_list().cloned().unwrap_or_default();
+        if !facts.is_empty() && undoable {
+            let changed = self.undo.pop();
+            let before = self.facts.clone();
+            match self.change_facts(&facts, &[], &label, body.get("page").as_str().unwrap_or(""), None, None) {
+                Ok(_) => {
+                    let said = self.undo.pop().expect("the facts are a step");
+                    let steps = changed.into_iter().chain([said]).collect();
+                    self.remember(Step::All { steps, label: label.clone() });
+                }
+                Err(e) => {
+                    self.facts = before;
+                    if let Some(c) = changed {
+                        self.take(c)?;
+                    }
+                    return Err(e);
+                }
+            }
+        }
         if keep.iter().any(|o| first_path(o) == "palette") {
             self.sync_facts().map_err(|e| Refused { code: 500, error: e })?; // another emoji preset: its own picks take the place of the last one's
         }
@@ -806,8 +826,10 @@ impl Project {
             }
             let ev: Vec<Py> = m.get("ev").as_list().map(|l| l.iter().filter(|u| u.as_f64().is_some_and(|u| lo as f64 <= u && u <= hi as f64)).cloned().collect()).unwrap_or_default();
             let mut h = pydict![("keys", keys), ("prop", prop), ("ev", ev), ("from", lo), ("to", hi)];
-            if let Some(pv) = m.as_dict().and_then(|d| d.get("pv")) {
-                h.as_dict_mut().unwrap().insert("pv", pv.clone());
+            for k in ["pv", "over"] {
+                if let Some(v) = m.as_dict().and_then(|d| d.get(k)) {
+                    h.as_dict_mut().unwrap().insert(k, v.clone());
+                }
             }
             halves.push(h);
         }
@@ -1156,6 +1178,18 @@ mod tests {
         keys.pop();
         follow_keys(g, &mut Drift, &keys, Some(25), &mut prop, &mut ev);
         assert_eq!(prop.get("22").and_then(|v| v.as_list()).map(|l| l[0].as_f64().unwrap()), Some(32.0));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_box_and_its_facts_are_one_step() {
+        let (d, mut p) = project();
+        p.post_ops(&Py::parse(r#"{"ops": [{"op": "set", "path": ["manual", "m1"], "value": {"keys": {"30": [50, 50, 10]}, "over": ["1"]}}],
+                                  "facts": [{"kind": "same", "pieces": ["m1", "1"]}], "label": "add a cover"}"#).unwrap()).unwrap();
+        assert_eq!(p.facts().len(), 1);
+        assert_eq!(p.undo_last(false).unwrap().as_deref(), Some("add a cover"));
+        assert!(p.edits.get("manual").get("m1").is_null());
+        assert!(p.facts().is_empty());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

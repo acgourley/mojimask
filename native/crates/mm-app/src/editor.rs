@@ -12,6 +12,9 @@
 //! frame; with none, it makes a new one. The picture says which (`view.draw_hint`). The box is chosen when you drag
 //! (a new one is selected at once, before it's followed), shows where you put it straight away, and its path is
 //! filled in after. Delete removes a box you made; a box the scan found is answered Not a face.
+//! A drag with a box the scan found selected, or over one (overlapping it 40%, the overlap at which two boxes are
+//! one face), makes a box of yours that takes over from it (mm_records resolve, edits.manual[id].over) and is the
+//! same person, so it keeps their emoji.
 //!
 //! **Keyframes:** every placement is a keyframe (mm_core::edits, "Keyframes"). A box on one of its keyframes is
 //! tagged on the picture with an × that deletes that keyframe (the box's only keyframe deletes the box); `,` and `.`
@@ -57,6 +60,8 @@ pub struct Ui {
     pub pending: BTreeSet<String>,
     pub last_cover: u64,
     pub following: String,
+    /// the scan's box the box being drawn takes over
+    pub taking: Option<String>,
     /// developer mode: what Export labels wrote
     pub labels: String,
     /// the timeline's columns, made once per revision of the edits
@@ -401,6 +406,7 @@ fn make_view(sh: &Shared, doc: &Value, ui: &Ui, decs: &[Value], palettes: &Value
                       else { "edit.draw.places" };
             tx.t(key, &v(&[("piece", p.clone())]))
         }
+        Some(p) if !is_hidden_piece(edits, p) => tx.t("edit.draw.takes_over", &v(&[("piece", p.clone())])),
         _ => String::new(),
     };
     // the selected box's keyframes: the timeline's marks, and where , and . go
@@ -987,6 +993,21 @@ fn draw_box(sh: &Arc<Shared>, x0: f64, y0: f64, x1: f64, y1: f64) -> Result<Valu
         let edits = &l.doc["edits"];
         let selected = l.ed.piece.clone()
             .filter(|p| (edits["manual"].get(p).is_some() || l.ed.pending.contains(p)) && !is_hidden_piece(edits, p));
+        // a new box takes over the scan's box that's selected, else the one it's drawn over
+        let c = [(x0 + x1) / 2.0, (y0 + y1) / 2.0, s.max(6.0)];
+        let scan_sel = l.ed.piece.clone().filter(|p| edits["manual"].get(p).is_none() && !l.ed.pending.contains(p) && !is_hidden_piece(edits, p));
+        let over = if selected.is_some() { None } else {
+            scan_sel.or_else(|| {
+                let iou = |a: [f64; 3], b: [f64; 3]| {
+                    let (ix, iy) = ((a[2] + b[2]) / 2.0 - (a[0] - b[0]).abs(), (a[2] + b[2]) / 2.0 - (a[1] - b[1]).abs());
+                    let i = ix.clamp(0.0, a[2].min(b[2])) * iy.clamp(0.0, a[2].min(b[2]));
+                    i / (a[2] * a[2] + b[2] * b[2] - i)
+                };
+                resolved_at(&l.doc, t).into_iter().filter(|b| edits["manual"].get(&b.5).is_none())
+                    .map(|b| (iou(c, [b.1, b.2, b.3]), b.5)).filter(|x| x.0 >= 0.4).max_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1)
+            })
+        };
+        l.ed.taking = over.clone();
         let id = selected.unwrap_or_else(|| {
             let top = edits["manual"].as_object().into_iter().flatten().filter_map(|(k, _)| k.strip_prefix('m')?.parse::<u64>().ok()).max().unwrap_or(0);
             let n = top.max(edits["manual_next"].as_u64().unwrap_or(0)).max(l.ed.last_cover) + 1;
@@ -997,7 +1018,7 @@ fn draw_box(sh: &Arc<Shared>, x0: f64, y0: f64, x1: f64, y1: f64) -> Result<Valu
             l.ed.person = Some(id.clone());
             id
         });
-        ([(x0 + x1) / 2.0, (y0 + y1) / 2.0, s.max(6.0)], id)
+        (c, id)
     };
     rebuild(sh);
     place(sh, id.clone(), t, c);
@@ -1007,12 +1028,19 @@ fn draw_box(sh: &Arc<Shared>, x0: f64, y0: f64, x1: f64, y1: f64) -> Result<Valu
 /// Your placement of cover `id` on frame t: saved (one undo step), then followed from there.
 fn place(sh: &Arc<Shared>, id: String, t: usize, c: [f64; 3]) {
     work(sh, "place", move |sh| {
-        let (manual, trim) = {
-            let l = sh.lib.lock().unwrap();
-            (l.doc["edits"]["manual"].clone(), l.doc["edits"]["trims"][id.as_str()].clone())
+        let (manual, trim, over) = {
+            let mut l = sh.lib.lock().unwrap();
+            let over = l.ed.taking.take();
+            (l.doc["edits"]["manual"].clone(), l.doc["edits"]["trims"][id.as_str()].clone(), over)
         };
         let new = manual.get(id.as_str()).is_none();
         let mut m = if new { json!({"keys": {}, "prop": {}, "ev": []}) } else { manual[id.as_str()].clone() };
+        let mut o = vec![];
+        let mut said = vec![];
+        if let (true, Some(p)) = (new, &over) {
+            m["over"] = json!([p]);
+            said.push(json!({"kind": "same", "pieces": [id.clone(), p.clone()]})); // the same person as the box it takes over
+        }
         m["keys"][t.to_string()] = json!(c);
         if let Some(prop) = m["prop"].as_object_mut() {
             prop.remove(&t.to_string());
@@ -1024,7 +1052,7 @@ fn place(sh: &Arc<Shared>, id: String, t: usize, c: [f64; 3]) {
         if let Some(to) = m["to"].as_u64() {
             m["to"] = json!(to.max(t as u64));
         }
-        let mut o = vec![json!({"op": "set", "path": ["manual", id.clone()], "value": m})];
+        o.insert(0, json!({"op": "set", "path": ["manual", id.clone()], "value": m}));
         if let Some(n) = id.strip_prefix('m').and_then(|n| n.parse::<u64>().ok()).filter(|_| new) {
             o.push(json!({"op": "set", "path": ["manual_next"], "value": n}));
         }
@@ -1035,7 +1063,8 @@ fn place(sh: &Arc<Shared>, id: String, t: usize, c: [f64; 3]) {
             }
         }
         sh.lib.lock().unwrap().ed.following = id.clone();
-        let saved = ops(sh, o, if new { "add a cover" } else { "correct a cover" });
+        let label = if new { "add a cover" } else { "correct a cover" };
+        let saved = call(sh, |c, pid| c.ops(pid, &json!({"ops": o, "label": label, "facts": said, "page": "edit"}))).map(|r| took(sh, &r));
         sh.lib.lock().unwrap().ed.pending.remove(&id);
         let followed = saved.and_then(|_| call(sh, |e, pid| e.follow(pid, &json!({"piece": id, "t": t}))));
         sh.lib.lock().unwrap().ed.following.clear();
