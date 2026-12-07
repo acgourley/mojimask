@@ -78,10 +78,10 @@ impl Yuv {
         #[cfg(target_os = "macos")]
         if std::env::var("MM_GST_MAP").is_err() {
             if let Some(pb) = crate::mac::cv::pixbuf(f.buffer.as_ref()) {
-                return Self::from_pixbuf(&pb, f.info.format() == gst_video::VideoFormat::P01010le);
+                return Self::from_pixbuf(&pb, f.info.format() == gst_video::VideoFormat::P01010le, None);
             }
         }
-        Self::from_gst(f)
+        Self::from_gst(f, None)
     }
 
     /// The 8-bit video-range NV12 video_io's detect colour starts from: it asks AVFoundation for
@@ -89,39 +89,47 @@ impl Yuv {
     /// P010, full range) is VideoToolbox's pixel transfer of the decoded buffer (mac::vt; measured identical on the
     /// 10-bit SDR, HLG and PQ clips). Off the Mac, or without a CVPixelBuffer: the decoded planes, 10-bit codes / 4.
     pub fn for_detect(f: &crate::Frame, tags: Option<&str>) -> Result<Yuv> {
+        Self::for_detect_in(f, tags, None)
+    }
+
+    /// [`Yuv::for_detect`], only the rectangle `area` (x, y, w, h: luma pixels, even) of the stored frame, when given.
+    pub fn for_detect_in(f: &crate::Frame, tags: Option<&str>, area: Option<[usize; 4]>) -> Result<Yuv> {
         #[cfg(target_os = "macos")]
         if std::env::var("MM_GST_MAP").is_err() {
             if let Some(pb) = crate::mac::cv::pixbuf(f.buffer.as_ref()) {
                 use objc2_core_video::*;
                 let v = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
                 if CVPixelBufferGetPixelFormatType(&pb) == v {
-                    return Self::from_pixbuf(&pb, false);
+                    return Self::from_pixbuf(&pb, false, area);
                 }
                 let t = crate::mac::vt::tags_for(tags, CVPixelBufferGetWidth(&pb) as u32);
                 let d = crate::mac::vt::transfer(&pb, &t, v)?;
-                return Self::from_pixbuf(&d, false);
+                return Self::from_pixbuf(&d, false, area);
             }
         }
         let _ = tags;
-        Self::from_frame(f)
+        Self::from_gst(f, area)
     }
 
     #[cfg(target_os = "macos")]
-    fn from_pixbuf(pb: &objc2_core_video::CVPixelBuffer, ten: bool) -> Result<Yuv> {
+    fn from_pixbuf(pb: &objc2_core_video::CVPixelBuffer, ten: bool, area: Option<[usize; 4]>) -> Result<Yuv> {
         use objc2_core_video::*;
         unsafe {
             if CVPixelBufferLockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly) != kCVReturnSuccess {
                 anyhow::bail!("CVPixelBufferLockBaseAddress");
             }
-            let (w, h) = (CVPixelBufferGetWidthOfPlane(pb, 0), CVPixelBufferGetHeightOfPlane(pb, 0));
+            let (fw, fh) = (CVPixelBufferGetWidthOfPlane(pb, 0), CVPixelBufferGetHeightOfPlane(pb, 0));
             let (cw, ch) = (CVPixelBufferGetWidthOfPlane(pb, 1), CVPixelBufferGetHeightOfPlane(pb, 1));
+            let [x0, y0, w, h] = area.unwrap_or([0, 0, fw, fh]);
+            let (cw, ch) = if area.is_some() { (w / 2, h / 2) } else { (cw, ch) };
             let mut y = vec![0u16; w * h];
             let mut uv = vec![0u16; cw * ch * 2];
-            for (p, out, pw, ph) in [(0usize, &mut y, w, h), (1, &mut uv, cw * 2, ch)] {
+            for (p, out, pw, ph, ox, oy) in [(0usize, &mut y, w, h, x0, y0), (1, &mut uv, cw * 2, ch, x0, y0 / 2)] {
                 let base = CVPixelBufferGetBaseAddressOfPlane(pb, p) as *const u8;
                 let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, p);
+                let b = if ten { 2 } else { 1 };
                 for r in 0..ph {
-                    let row = std::slice::from_raw_parts(base.add(r * stride), pw * if ten { 2 } else { 1 });
+                    let row = std::slice::from_raw_parts(base.add((oy + r) * stride + ox * b), pw * b);
                     for c in 0..pw {
                         out[r * pw + c] = if ten { u16::from_le_bytes([row[2 * c], row[2 * c + 1]]) >> 6 } else { row[c] as u16 };
                     }
@@ -132,18 +140,19 @@ impl Yuv {
         }
     }
 
-    fn from_gst(f: &crate::Frame) -> Result<Yuv> {
+    fn from_gst(f: &crate::Frame, area: Option<[usize; 4]>) -> Result<Yuv> {
         let vf = gst_video::VideoFrameRef::from_buffer_ref_readable(f.buffer.as_ref(), &f.info).map_err(|_| anyhow!("map"))?;
         let ten = f.info.format() == gst_video::VideoFormat::P01010le;
-        let (w, h) = (f.info.width() as usize, f.info.height() as usize);
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let [x0, y0, w, h] = area.unwrap_or([0, 0, f.info.width() as usize, f.info.height() as usize]);
+        let (cw, ch) = if area.is_some() { (w / 2, h / 2) } else { (w.div_ceil(2), h.div_ceil(2)) };
         let mut y = vec![0u16; w * h];
         let mut uv = vec![0u16; cw * ch * 2];
-        for (p, out, pw, ph) in [(0u32, &mut y, w, h), (1, &mut uv, cw * 2, ch)] {
+        let b = if ten { 2 } else { 1 };
+        for (p, out, pw, ph, ox, oy) in [(0u32, &mut y, w, h, x0, y0), (1, &mut uv, cw * 2, ch, x0, y0 / 2)] {
             let stride = vf.plane_stride()[p as usize] as usize;
             let data = vf.plane_data(p).map_err(|_| anyhow!("plane"))?;
             for r in 0..ph {
-                let row = &data[r * stride..];
+                let row = &data[(oy + r) * stride + ox * b..];
                 for c in 0..pw {
                     out[r * pw + c] = if ten { u16::from_le_bytes([row[2 * c], row[2 * c + 1]]) >> 6 } else { row[c] as u16 };
                 }
@@ -332,6 +341,47 @@ pub fn frame_bgr(f: &crate::Frame, probe: &crate::Probe, tags: Option<&str>, col
     let (dw, dh) = if probe.rotation == 90 || probe.rotation == 270 { (probe.height, probe.width) } else { (probe.width, probe.height) };
     let img = if (img.w, img.h) != (dw, dh) { resize_area(&img, dw, dh) } else { img };
     Ok(upright(&img, probe.rotation))
+}
+
+/// The detect-colour picture ([`frame_bgr`] with Colour::Detect) of only the part of the upright frame around `r` =
+/// [x0, y0, x1, y1] (upright pixels), without converting the rest: (the picture, its top-left in upright pixels). It
+/// covers `r` where `r` is inside the frame (a pixel or two more), and is within a level or so of frame_bgr's pixels
+/// there (`mm-media-parity rect-same`). For small moving pictures of big frames (mm-app loops.rs): a 4K frame's
+/// whole conversion was most of their cost.
+pub fn detect_rect(f: &crate::Frame, probe: &crate::Probe, tags: Option<&str>, r: [f64; 4]) -> Result<(Bgr, [f64; 2])> {
+    let rot = probe.rotation;
+    let (dw, dh) = if rot == 90 || rot == 270 { (probe.height as f64, probe.width as f64) } else { (probe.width as f64, probe.height as f64) };
+    // the rectangle before the turn (frame_bgr turns last): upright (ux, uy) <- (px, py)
+    let [ux0, uy0, ux1, uy1] = r;
+    let [px0, py0, px1, py1] = match rot {
+        90 => [uy0, dh - ux1, uy1, dh - ux0],
+        270 => [dw - uy1, ux0, dw - uy0, ux1],
+        180 => [dw - ux1, dh - uy1, dw - ux0, dh - uy0],
+        _ => [ux0, uy0, ux1, uy1],
+    };
+    let (sw, sh) = (f.info.width() as f64, f.info.height() as f64);
+    let (kx, ky) = (sw / dw, sh / dh);
+    // stored pixels, a pixel's margin, even (chroma is in 2x2 blocks), inside the frame
+    let even_dn = |v: f64, hi: f64| ((v.floor() - 2.0).clamp(0.0, hi) as usize) & !1;
+    let even_up = |v: f64, hi: f64| (((v.ceil() + 2.0).clamp(0.0, hi) as usize) + 1) & !1;
+    let (sx0, sy0) = (even_dn(px0 * kx, sw), even_dn(py0 * ky, sh));
+    let (sx1, sy1) = (even_up(px1 * kx, sw).min(sw as usize & !1), even_up(py1 * ky, sh).min(sh as usize & !1));
+    if sx1 <= sx0 || sy1 <= sy0 {
+        return Ok((Bgr { w: 0, h: 0, data: vec![] }, [0.0, 0.0]));
+    }
+    let yuv = Yuv::for_detect_in(f, tags, Some([sx0, sy0, sx1 - sx0, sy1 - sy0]))?;
+    let img = yuv_to_bgr(&yuv, Colour::Detect, DETECT_BGR);
+    // to display pixels, then upright
+    let (qx0, qy0, qx1, qy1) = (sx0 as f64 / kx, sy0 as f64 / ky, sx1 as f64 / kx, sy1 as f64 / ky);
+    let (rw, rh) = (((qx1 - qx0).round() as u32).max(1), ((qy1 - qy0).round() as u32).max(1));
+    let img = if (img.w, img.h) != (rw, rh) { resize_area(&img, rw, rh) } else { img };
+    let at = match rot {
+        90 => [dh - qy1, qx0],
+        270 => [qy0, dw - qx1],
+        180 => [dw - qx1, dh - qy1],
+        _ => [qx0, qy0],
+    };
+    Ok((upright(&img, rot), at))
 }
 
 /// The display colour through VideoToolbox's pixel transfer (mac::vt), exactly AVFoundation's: on the Mac, when the

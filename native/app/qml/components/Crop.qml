@@ -4,6 +4,7 @@
 import QtQuick
 import QtQuick.Window
 import QtQuick.Effects
+import Mojimask.Native
 import ".."
 
 Picture {
@@ -12,6 +13,10 @@ Picture {
     property real progress: -1
     property real radius: 8
     property bool boxes: true
+    // a loop played as video (loops.rs): its key, the frame to hold (scrubbing, -1: play), and the frame on screen
+    property string loopKey: ""
+    property int loopHold: -1
+    readonly property int loopShown: loop.item ? loop.item.shown : -1
     readonly property real n: width
     readonly property real k: crop && crop.half > 0 ? width / (2 * crop.half) : 1
     // the longer side to ask the server for (Picture.qml)
@@ -37,6 +42,18 @@ Picture {
             cache: true
             retainWhileLoading: true
             smooth: true
+        }
+        Loader {
+            id: loop
+            anchors.fill: parent
+            active: c.loopKey !== ""
+            sourceComponent: LoopItem {
+                objectName: "loop-video"
+                loopKey: c.loopKey
+                hold: c.loopHold
+                // (drawn through the rounded mask, so never `visible: false`: it would never draw its first frame)
+                opacity: shown >= 0 ? 1 : 0
+            }
         }
         Repeater {
             // the grey box under the green one; a thin white edge outside so both show on any picture

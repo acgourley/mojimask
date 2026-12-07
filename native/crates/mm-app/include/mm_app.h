@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define MM_APP_ABI 1
+#define MM_APP_ABI 2
 
 typedef struct MmApp MmApp;
 
@@ -48,6 +48,10 @@ void mm_app_string_free(char *s);
  * state editor.video.width x height) on the host's device and queue (Metal: id<MTLDevice>, id<MTLCommandQueue>).
  * Returns 0, or -1 with a message in err. */
 int32_t mm_app_render(MmApp *app, void *device, void *queue, void *texture, MmRenderInfo *out, char *err, int32_t errlen);
+/* Render thread. Draw loop `key` (a Decisions picture: store.call("loop_frames") gives its key) into the host's
+ * texture (RGBA8, any size): frame `hold` of it if >= 0, else the one its clock is at. Returns the loop's frame now
+ * shown, -1 when none is ready yet, -2 on an error (message in err). */
+int32_t mm_app_render_loop(MmApp *app, const char *key, void *device, void *queue, void *texture, int32_t hold, char *err, int32_t errlen);
 /* Render thread: drop GPU objects made on the host's device (before the device goes away). */
 void mm_app_release_gpu(MmApp *app);
 

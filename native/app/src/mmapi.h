@@ -13,6 +13,7 @@ struct MmApi {
     void (*string_free)(char *);
     int32_t (*render)(MmApp *, void *, void *, void *, MmRenderInfo *, char *, int32_t);
     void (*release_gpu)(MmApp *);
+    int32_t (*render_loop)(MmApp *, const char *, void *, void *, void *, int32_t, char *, int32_t);
     QString path; // where it was loaded from
 
     // Load the API (lib: the dylib's path in dev; ignored with MM_STATIC). Returns an error message or "".

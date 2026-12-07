@@ -18,6 +18,7 @@ pub(crate) mod export;
 pub(crate) mod ffi;
 pub(crate) mod library;
 pub(crate) mod log;
+pub(crate) mod loops;
 pub(crate) mod people;
 pub(crate) mod player;
 pub(crate) mod records;
@@ -85,6 +86,8 @@ pub struct Shared {
     /// the pages show their developer parts (starts as --dev; `set_dev` turns it off to see what everyone sees, the
     /// hooks staying on)
     pub ui_dev: AtomicBool,
+    /// the Decisions page's moving pictures (loops.rs)
+    pub loops: loops::Loops,
 }
 
 impl Shared {
@@ -154,6 +157,7 @@ impl App {
             recs: Mutex::new(None),
             grain: decoder::Grain::default(),
             ui_dev: AtomicBool::new(cfg_dev),
+            loops: loops::Loops::default(),
         });
         let s2 = sh.clone();
         std::thread::Builder::new().name("mm-decode".into()).spawn(move || decoder::run(rx, s2)).unwrap();

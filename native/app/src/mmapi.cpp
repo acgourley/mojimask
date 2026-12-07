@@ -16,6 +16,7 @@ QString MmApi::load(const QString &) {
     string_free = mm_app_string_free;
     render = mm_app_render;
     release_gpu = mm_app_release_gpu;
+    render_loop = mm_app_render_loop;
     path = QStringLiteral("(static)");
     return {};
 }
@@ -32,7 +33,8 @@ QString MmApi::load(const QString &lib) {
     string_free = reinterpret_cast<decltype(string_free)>(sym("mm_app_string_free"));
     render = reinterpret_cast<decltype(render)>(sym("mm_app_render"));
     release_gpu = reinterpret_cast<decltype(release_gpu)>(sym("mm_app_release_gpu"));
-    if (!abi || !create || !destroy || !state || !call || !string_free || !render || !release_gpu)
+    render_loop = reinterpret_cast<decltype(render_loop)>(sym("mm_app_render_loop"));
+    if (!abi || !create || !destroy || !state || !call || !string_free || !render || !release_gpu || !render_loop)
         return QStringLiteral("%1 lacks a mm_app_* symbol").arg(lib);
     if (abi() != MM_APP_ABI) return QStringLiteral("%1 has ABI %2, the host wants %3").arg(lib).arg(abi()).arg(MM_APP_ABI);
     path = lib;

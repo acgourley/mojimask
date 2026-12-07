@@ -273,6 +273,63 @@ fn main() -> Result<()> {
             println!("{}", json!({"w": d.probe.width, "h": d.probe.height, "frames": n, "decode_ms": ms(dec, n), "detect_colour_ms": ms(conv, n),
                                   "jpeg_encode_ms": ms(enc, k), "jpeg_decode_ms": ms(jdec, k)}));
         }
+        "rect-same" => {
+            // rect-same CLIP: convert::detect_rect against frame_bgr's whole picture, on a few frames and rectangles
+            // (some reaching past the edges): the largest and mean difference where both have the pixel, and the ms
+            let mut d = mm_media::Decoder::open(&a[2])?;
+            let tags = d.colour_tags().map(|s| s.to_string());
+            let (mut worst, mut sum, mut cnt, mut full_ms, mut rect_ms) = (0u8, 0f64, 0f64, 0f64, 0f64);
+            for t in [3usize, 40, 77] {
+                let f = d.frame_at(t)?.ok_or_else(|| anyhow::anyhow!("no frame {t}"))?;
+                let t0 = std::time::Instant::now();
+                let whole = mm_media::convert::frame_bgr(&f, &d.probe, tags.as_deref(), mm_media::convert::Colour::Detect)?;
+                full_ms += t0.elapsed().as_secs_f64() * 1e3;
+                let (w, h) = (whole.w as f64, whole.h as f64);
+                for r in [[0.1, 0.2, 0.3, 0.4], [0.5, 0.5, 0.62, 0.7], [-0.05, 0.8, 0.1, 1.05], [0.9, -0.02, 1.03, 0.1]] {
+                    let r = [r[0] * w, r[1] * h, r[2] * w, r[3] * h];
+                    let t0 = std::time::Instant::now();
+                    let (pic, at) = mm_media::convert::detect_rect(&f, &d.probe, tags.as_deref(), r)?;
+                    rect_ms += t0.elapsed().as_secs_f64() * 1e3;
+                    for y in 0..pic.h as usize {
+                        for x in 0..pic.w as usize {
+                            let (ux, uy) = (at[0] as i64 + x as i64, at[1] as i64 + y as i64);
+                            if ux < 0 || uy < 0 || ux >= w as i64 || uy >= h as i64 || (ux as f64) < r[0] || (uy as f64) < r[1] || (ux as f64) >= r[2] || (uy as f64) >= r[3] {
+                                continue;
+                            }
+                            for c in 0..3 {
+                                let p = pic.data[(y * pic.w as usize + x) * 3 + c];
+                                let q = whole.data[((uy as usize) * whole.w as usize + ux as usize) * 3 + c];
+                                let df = p.abs_diff(q);
+                                worst = worst.max(df);
+                                sum += df as f64;
+                                cnt += 1.0;
+                            }
+                        }
+                    }
+                }
+            }
+            println!("{}", json!({"rotation": d.probe.rotation, "max_diff": worst, "mean_diff": (sum / cnt.max(1.0) * 1000.0).round() / 1000.0,
+                                  "values": cnt, "whole_ms": (full_ms / 3.0).round(), "rect_ms": (rect_ms / 12.0 * 10.0).round() / 10.0}));
+        }
+        "seek-cost" => {
+            // seek-cost CLIP [K]: what one picture costs the app's frame server when it isn't next in line: K seeks
+            // to pseudo-random slots (decode from the keyframe before, then the detect colour), ms each.
+            let mut d = mm_media::Decoder::open(&a[2])?;
+            let tags = d.colour_tags().map(|s| s.to_string());
+            let k: usize = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(20);
+            let n = (d.probe.duration * d.probe.fps) as usize;
+            let (mut x, mut ms) = (777u64, vec![]);
+            for _ in 0..k {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let t = ((x >> 33) as usize) % n.max(1);
+                let t0 = std::time::Instant::now();
+                let f = d.frame_at(t)?.ok_or_else(|| anyhow::anyhow!("no frame {t}"))?;
+                let _ = mm_media::convert::frame_bgr(&f, &d.probe, tags.as_deref(), mm_media::convert::Colour::Detect)?;
+                ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            ms.sort_by(|a, b| a.total_cmp(b));
+            println!("{}", json!({"seeks": k, "median_ms": ms[k / 2].round(), "max_ms": ms[k - 1].round()}));
+        }
         "seek-same" => {
             // seek-same CLIP [K]: every slot's detect-colour picture going forward, then K seeks (fixed pseudo-random
             // slots, frame_at from wherever the decoder is) must give the same bytes: the scan reads frames both ways.

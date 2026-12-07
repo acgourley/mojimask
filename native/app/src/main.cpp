@@ -20,6 +20,7 @@
 #include "mmapi.h"
 #include "store.h"
 #include "videoitem.h"
+#include "loopitem.h"
 #include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
@@ -154,6 +155,7 @@ int main(int argc, char **argv) {
     }
 
     qmlRegisterType<VideoItem>("Mojimask.Native", 1, 0, "VideoItem");
+    qmlRegisterType<LoopItem>("Mojimask.Native", 1, 0, "LoopItem");
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("store", &store);
     MacMenu macMenu;

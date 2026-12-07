@@ -1323,7 +1323,20 @@ pub fn cmd_loop_frames(sh: &Arc<Shared>, pic: usize) -> Value {
         boxes: &l.boxes,
         missing: l.missing,
     };
-    decide::loop_frames(&l.decisions, &l.dec_ui, &cx, pic)
+    let mut r = decide::loop_frames(&l.decisions, &l.dec_ui, &cx, pic);
+    drop(l);
+    // played as video (loops.rs): the page's item draws loop `key`
+    if let Some(fs) = r["frames"].as_array() {
+        let frames: Vec<(usize, [f64; 4])> = fs.iter().filter_map(|f| {
+            let (t, x, y, h) = (f["t"].as_u64()?, f["cx"].as_f64()?, f["cy"].as_f64()?, f["half"].as_f64()?);
+            Some((t as usize, [x - h, y - h, 2.0 * h, 2.0 * h]))
+        }).collect();
+        let video = sh.st.lock().unwrap().project.video.clone();
+        if !video.is_empty() && frames.len() == fs.len() {
+            r["key"] = json!(sh.loops.add(&video, frames, r["fps"].as_f64().unwrap_or(24.0)));
+        }
+    }
+    r
 }
 
 /// Undo / redo the project's last change (its server's history, shared by every page).

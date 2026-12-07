@@ -40,6 +40,8 @@ pub struct GpuState {
     shown: Option<(u64, usize)>,
     /// draws a project's records (records.rs): (project, records key)
     drawer: Option<(String, mm_render::draw::Drawer)>,
+    /// loops.rs's textures: the host texture's pointer -> (it, last used, (loop, frame) in it)
+    pub loop_targets: std::collections::HashMap<usize, (wgpu::Texture, std::time::Instant, (String, usize))>,
 }
 
 impl GpuState {
@@ -54,6 +56,7 @@ impl GpuState {
             out: None,
             target: None,
             shown: None,
+            loop_targets: Default::default(),
             drawer: None,
         })
     }
