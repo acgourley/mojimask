@@ -52,9 +52,11 @@ Rectangle {
                 Layout.fillWidth: true
                 columns: Math.max(1, Math.floor((width + 14) / (212 + 14)))
                 columnSpacing: 14; rowSpacing: 14
+                // by count, not the list: a name or emoji changed keeps every card and only updates them (a new
+                // list made all 73 cards and their pictures again on the user's party clip, seconds)
                 Repeater {
-                    model: page.ppl.cards || []
-                    delegate: PersonCard { required property var modelData; c: modelData; Layout.fillWidth: true; Layout.preferredWidth: 1; Layout.alignment: Qt.AlignTop }
+                    model: (page.ppl.cards || []).length
+                    delegate: PersonCard { required property int index; c: page.ppl.cards[index] || ({}); Layout.fillWidth: true; Layout.preferredWidth: 1; Layout.alignment: Qt.AlignTop }
                 }
             }
             GridLayout {
@@ -64,8 +66,8 @@ Rectangle {
                 columns: Math.max(1, Math.floor((width + 14) / (212 + 14)))
                 columnSpacing: 14; rowSpacing: 14
                 Repeater {
-                    model: page.ppl.brief || []
-                    delegate: PersonCard { required property var modelData; c: modelData; Layout.fillWidth: true; Layout.preferredWidth: 1; Layout.alignment: Qt.AlignTop }
+                    model: (page.ppl.brief || []).length
+                    delegate: PersonCard { required property int index; c: page.ppl.brief[index] || ({}); Layout.fillWidth: true; Layout.preferredWidth: 1; Layout.alignment: Qt.AlignTop }
                 }
             }
             Rectangle {
@@ -199,7 +201,7 @@ Rectangle {
                     Text { text: card.c.line; font.family: Theme.body; font.pixelSize: 12; color: Theme.dim; Layout.fillWidth: true; wrapMode: Text.Wrap }
                     MmButton { objectName: "faces-" + card.c.tid; variant: "link"; text: T.t("people.their_faces"); font.pixelSize: 12; onClicked: store.call("people_toggle", { what: "strip", tid: card.c.tid }) }
                     Text { visible: card.c.why; text: "·"; color: Theme.dim; font.pixelSize: 12 }
-                    MmButton { objectName: "why-" + card.c.tid; visible: card.c.why; variant: "link"; text: T.t("people.why"); font.pixelSize: 12; onClicked: store.call("go", { page: "decisions", piece: card.c.pieces[0] }) }
+                    MmButton { objectName: "why-" + card.c.tid; visible: card.c.why; variant: "link"; text: T.t("people.why"); font.pixelSize: 12; onClicked: store.call("go", { page: "decisions", who: card.c.pieces[0] }) }
                 }
                 GridLayout {
                     objectName: "strip-" + card.c.tid

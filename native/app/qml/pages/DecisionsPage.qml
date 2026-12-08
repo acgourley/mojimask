@@ -109,10 +109,13 @@ Rectangle {
             }
         }
 
-        // only one box's decisions (the Editor's R, People's Why): decisions.html #piecebar
+        // only one box's decisions (the Editor's R): decisions.html #piecebar; or one person's (People's Why), with
+        // the people they might be: picking one lists only the questions between the two
         Rectangle {
+            id: piecebar
             objectName: "piecebar"
-            visible: (page.dec.piece || "") !== ""
+            readonly property bool who: (page.dec.who || "") !== ""
+            visible: (page.dec.piece || "") !== "" || who
             Layout.fillWidth: true
             implicitHeight: pcol.implicitHeight + 20
             radius: 12
@@ -124,10 +127,10 @@ Rectangle {
                 spacing: 4
                 Row {
                     spacing: 6
-                    Text { textFormat: Text.StyledText; text: page.dec.piece_text || ""; font.family: Theme.body; font.pixelSize: 13; color: Theme.text }
+                    Text { objectName: "piece-text"; textFormat: Text.StyledText; text: (piecebar.who ? page.dec.who_text : page.dec.piece_text) || ""; font.family: Theme.body; font.pixelSize: 13; color: Theme.text }
                     Text {
                         objectName: "piece-nearby"
-                        visible: (page.dec.nearby_text || "") !== ""
+                        visible: !piecebar.who && (page.dec.nearby_text || "") !== ""
                         text: (page.dec.nearby_text || "") + " ·"; font.family: Theme.body; font.pixelSize: 13; color: Theme.accent
                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: store.call("decisions_nearby") }
                     }
@@ -137,7 +140,25 @@ Rectangle {
                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: store.call("decisions_piece", { piece: null }) }
                     }
                 }
-                Text { text: page.dec.split_hint || ""; font.family: Theme.body; font.pixelSize: 12; color: Theme.dim; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                Text { visible: text !== ""; text: page.dec.split_hint || ""; font.family: Theme.body; font.pixelSize: 12; color: Theme.dim; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                Flow {
+                    objectName: "with"
+                    visible: piecebar.who && (page.dec.with || []).length > 0
+                    Layout.fillWidth: true
+                    Layout.topMargin: 4
+                    spacing: 6
+                    Item { width: withLabel.implicitWidth + 4; height: 30; Text { id: withLabel; anchors.verticalCenter: parent.verticalCenter; text: page.dec.with_label || ""; font.family: Theme.body; font.pixelSize: 12; color: Theme.dim } }
+                    Repeater {
+                        model: page.dec.with || []
+                        delegate: Pill {
+                            required property var modelData
+                            objectName: "with-" + modelData.key
+                            text: modelData.label + " · " + modelData.n
+                            on: modelData.on
+                            onClicked: store.call("decisions_with", { tid: modelData.key })
+                        }
+                    }
+                }
             }
         }
 

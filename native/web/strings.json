@@ -249,7 +249,7 @@
   "edit.keys.click_what": "select",
   "edit.keys.del": "delete my box · face / not a face",
   "edit.keys.split": "split box here",
-  "edit.keys.why": "why this box (Decisions)",
+  "edit.keys.why": "this person's decisions",
   "edit.keys.trim": "start / end box here",
   "edit.keys.undo_correction": "delete the keyframe here",
   "edit.keys.keyframe": "previous / next keyframe",
@@ -540,6 +540,16 @@
     "other": "Hide {n} about boxes beside it"
   },
   "decisions.piece.all": "Show every decision",
+  "decisions.who.mine_html": {
+    "one": "<b>{who}</b>: {n} question about them.",
+    "other": "<b>{who}</b>: {n} questions about them."
+  },
+  "decisions.who.pair_html": {
+    "one": "<b>{who}</b> and <b>{with}</b>: {n} question, closest match first. Answer Yes to join them.",
+    "other": "<b>{who}</b> and <b>{with}</b>: {n} questions, closest match first. Answer Yes to join them."
+  },
+  "decisions.who.none": "No questions about them.",
+  "decisions.who.with": "Might be the same person as:",
   "decisions.piece.split_hint": "To change it for only part of the clip, split it in Edit (S) where it changes, then answer for that part.",
   "decisions.other_note_html": "Here the box you selected is the <b>grey</b> one. This answer changes the <b>green</b> box, not yours.",
   "decisions.empty.missing_title": "No decisions yet",

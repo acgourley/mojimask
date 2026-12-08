@@ -159,9 +159,10 @@ pub fn view(ui: &Ui, cx: &Ctx) -> PeopleState {
         let has = |d: &Value| p.pieces.contains(&idstr(&d["about"]["piece"])) || p.pieces.contains(&idstr(&d["about"]["person"]));
         let decs = cx.decisions.iter().filter(|d| has(d)).count();
         let maybes: Vec<&Value> = cx.decisions.iter().filter(|d| matches!(d["kind"].as_str(), Some("same" | "whose")) && by(d) == "open" && has(d)).collect();
-        let mut line = String::new();
+        // the number Edit and Decisions call them by (a name, once they have one, is in the name field)
+        let mut line = if name.is_empty() { crate::editor::person_label(tx, &p.tid, edits) + " · " } else { String::new() };
         if !photo {
-            line = tx.t("people.on_screen", &v(&[("s", format!("{:.1}", p.frames.len() as f64 / fps))]));
+            line += &tx.t("people.on_screen", &v(&[("s", format!("{:.1}", p.frames.len() as f64 / fps))]));
         }
         if p.pieces.len() > 1 {
             if !photo {
@@ -169,6 +170,7 @@ pub fn view(ui: &Ui, cx: &Ctx) -> PeopleState {
             }
             line += &tx.t("people.joined", &v(&[("n", p.pieces.len())]));
         }
+        let line = line.trim_end_matches(" · ").to_string();
         let emoji = emoji_for(&p.tid, edits, cx.palettes);
         let (bt, bc, _) = p.best.unwrap();
         let (x, y, cw, ch) = crop(bc, 1.4, 348.0, 264.0, w, h);

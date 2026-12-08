@@ -132,7 +132,7 @@ fn pid_of(tid: &str) -> Option<&str> {
     tid.strip_prefix('@')
 }
 
-fn person_label(tx: &crate::text::Text, tid: &str, edits: &Value) -> String {
+pub fn person_label(tx: &crate::text::Text, tid: &str, edits: &Value) -> String {
     if let Some(pid) = pid_of(tid) {
         let name = edits["people"][pid]["name"].as_str().unwrap_or("");
         if !name.is_empty() {
@@ -1249,11 +1249,12 @@ fn keyframe_step(sh: &Arc<Shared>, d: i64) -> Result<Value> {
     }
 }
 
-/// R: the selected box's decisions, in Decisions (filtered to its piece).
+/// R: the decisions about the selected box's person, in Decisions (the Why view).
 pub fn why(sh: &Arc<Shared>) -> Result<Value> {
     let piece = sh.lib.lock().unwrap().ed.piece.clone();
     let Some(p) = piece else { return Ok(json!(null)) };
-    crate::commands::dispatch(sh, "go", &json!({"page": "decisions", "piece": base_of(&p)}))
+    // the person's decisions, as People's Why (and from there the ones about them and one other person)
+    crate::commands::dispatch(sh, "go", &json!({"page": "decisions", "who": base_of(&p)}))
 }
 
 /// The first emoji in some typed or pasted text.

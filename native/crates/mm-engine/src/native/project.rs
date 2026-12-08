@@ -166,7 +166,7 @@ impl Proj {
             real,
             follow: Mutex::new(None),
             follow_cfg: follow::Cfg::new(&srv.cfg.scan, work),
-            looks: whose::Looks::default(),
+            looks: whose::Looks::open(work),
             frames: Arc::new(match mm_media::frames::ScanFrames::for_project(work) {
                 Ok(f) => f.sized(2, 1 << 30),
                 Err(_) => mm_media::frames::ScanFrames::open("", 1, 0), // no video named: every picture fails
@@ -284,7 +284,12 @@ impl Proj {
             }
         }
         let facts = self.doc.lock().unwrap().facts().to_vec();
+        let t0 = std::time::Instant::now();
+        let n0 = self.looks.made();
         let out = whose::questions(srv, self, &edits, &facts)?;
+        if self.looks.made() > n0 {
+            eprintln!("[native engine] whose-face questions: {} in {:.0} ms ({} looks worked out)", out.len(), t0.elapsed().as_secs_f64() * 1e3, self.looks.made() - n0);
+        }
         *self.yours.lock().unwrap() = Some((key, out.clone()));
         Ok(out)
     }

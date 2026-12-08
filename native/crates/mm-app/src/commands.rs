@@ -39,6 +39,8 @@ pub const HELP: &[(&str, &str)] = &[
     ("decisions_filter", "{filter?: open | user | rule | all, kind?: all | whose | same | overlap | track | blip}"),
     ("decisions_select", "{i}: select row i"),
     ("decisions_piece", "{piece}: only the decisions about one box (the Editor's R, People's Why); null: all"),
+    ("decisions_who", "{piece}: only the decisions about the person with this box (People's Why)"),
+    ("decisions_with", "{tid}: with a person chosen, only the questions between them and person tid (again: off)"),
     ("decisions_nearby", "with a piece: also show (or hide) the questions where it is the grey box"),
     ("decisions_key", "{key}: a key on the Decisions page: 1 2 3 (answer by slot), 0-9 (whose face), j k Up Down"),
     ("decisions_answer", "{id, answer}: answer a decision (answer null: clear it)"),
@@ -122,7 +124,15 @@ pub fn dispatch(sh: &Arc<Shared>, cmd: &str, a: &Value) -> Result<Value> {
             }
             if p == "decisions" {
                 // (app.html showDecisions: a piece filters to its box's decisions; none shows every decision)
-                library::cmd_dec_piece(sh, s("piece").or_else(|| a.get("piece").filter(|x| x.is_number()).map(|x| x.to_string())))?;
+                // (People's Why: `who`, the person with that box)
+                match a.get("who").map(crate::decide::idstr).filter(|w| !w.is_empty()) {
+                    Some(w) => {
+                        library::cmd_dec_who(sh, w);
+                    }
+                    None => {
+                        library::cmd_dec_piece(sh, s("piece").or_else(|| a.get("piece").filter(|x| x.is_number()).map(|x| x.to_string())))?;
+                    }
+                }
             }
             let r = library::cmd_go(sh, &p)?;
             persist(sh);
@@ -170,6 +180,8 @@ pub fn dispatch(sh: &Arc<Shared>, cmd: &str, a: &Value) -> Result<Value> {
         "decisions_filter" => Ok(library::cmd_dec_filter(sh, s("filter"), s("kind"))),
         "decisions_select" => Ok(library::cmd_dec_select(sh, num("i")? as usize)),
         "decisions_piece" => library::cmd_dec_piece(sh, s("piece").or_else(|| a.get("piece").filter(|x| x.is_number()).map(|x| x.to_string()))),
+        "decisions_who" => Ok(library::cmd_dec_who(sh, a.get("piece").map(crate::decide::idstr).unwrap_or_default())),
+        "decisions_with" => Ok(library::cmd_dec_with(sh, a.get("tid").map(crate::decide::idstr).unwrap_or_default())),
         "decisions_nearby" => Ok(library::cmd_dec_nearby(sh)),
         "edit_at" => library::cmd_edit_at(sh, num("t")? as usize, s("piece").or_else(|| a.get("piece").map(|x| x.to_string())).unwrap_or_default()),
         "result_done" => library::cmd_result_done(sh, &s("to").unwrap_or_else(|| "export".into())),

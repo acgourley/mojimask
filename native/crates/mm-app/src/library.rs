@@ -14,7 +14,7 @@ use anyhow::{anyhow, bail, Result};
 use mm_engine::native::{Act, Client};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -49,6 +49,8 @@ pub struct Lib {
     pub xp: crate::export::PageUi,
     /// after a restart: the page and frame to show once the project has opened again
     pub restore: Option<(String, usize)>,
+    /// answers waiting in the work queue (decision id, answer): a click that repeats one is dropped
+    pub answering: Vec<(String, Option<String>)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -1127,6 +1129,7 @@ pub fn redraw(sh: &Arc<Shared>) -> Result<()> {
         let mut guard = sh.lib.lock().unwrap();
         let l = &mut *guard;
         let fps = l.doc["fps"].as_f64().unwrap_or(30.0);
+        let who = decide::people_of(&sh.text, &l.doc);
         let cx = decide::Ctx {
             text: &tx,
             dev,
@@ -1136,6 +1139,7 @@ pub fn redraw(sh: &Arc<Shared>) -> Result<()> {
             h: l.doc["h"].as_f64().unwrap_or(0.0),
             boxes: &l.boxes,
             missing: l.missing,
+            people: &who,
         };
         let dec = decide::view(&l.decisions, &mut l.dec_ui, &cx);
         let pc = people::Ctx { text: &tx, base: &base, doc: &l.doc, decisions: &l.decisions, palettes: &l.palettes };
@@ -1191,6 +1195,8 @@ pub fn cmd_dec_piece(sh: &Arc<Shared>, piece: Option<String>) -> Result<Value> {
         let mut l = sh.lib.lock().unwrap();
         l.dec_ui.piece = piece.clone();
         l.dec_ui.nearby = false;
+        l.dec_ui.who = None;
+        l.dec_ui.with = None;
         if piece.is_some() {
             l.dec_ui.filter = "all".into();
             l.dec_ui.kind = "all".into();
@@ -1199,6 +1205,42 @@ pub fn cmd_dec_piece(sh: &Arc<Shared>, piece: Option<String>) -> Result<Value> {
     }
     queue_try(sh, "decisions", redraw);
     Ok(json!(piece))
+}
+
+/// Only one person's decisions (People's Why): `piece` is a box of theirs.
+pub fn cmd_dec_who(sh: &Arc<Shared>, piece: String) -> Value {
+    {
+        let mut l = sh.lib.lock().unwrap();
+        let me = decide::people_of(&sh.text, &l.doc).into_iter().find(|w| w.pieces.contains(&piece));
+        let u = &mut l.dec_ui;
+        u.piece = None;
+        u.nearby = false;
+        u.who_pieces = me.map(|w| w.pieces).unwrap_or_else(|| [piece.clone()].into());
+        u.who = Some(piece);
+        u.with = None;
+        u.filter = "all".into();
+        u.kind = "all".into();
+        u.cur = 0;
+    }
+    queue_try(sh, "decisions", redraw);
+    json!("ok")
+}
+
+/// With a person chosen: only the questions between them and person `tid` (again: every question about them).
+pub fn cmd_dec_with(sh: &Arc<Shared>, tid: String) -> Value {
+    {
+        let mut l = sh.lib.lock().unwrap();
+        let theirs = decide::people_of(&sh.text, &l.doc).into_iter().find(|w| w.tid == tid);
+        let u = &mut l.dec_ui;
+        u.with = match (&u.with, theirs) {
+            (Some(w), _) if w.tid == tid => None,
+            (_, Some(w)) if u.who.is_some() => Some(decide::With { tid, label: w.label, theirs: w.pieces, mine: u.who_pieces.clone() }),
+            _ => None,
+        };
+        u.cur = 0;
+    }
+    queue_try(sh, "decisions", redraw);
+    json!("ok")
 }
 
 pub fn cmd_dec_nearby(sh: &Arc<Shared>) -> Value {
@@ -1232,10 +1274,26 @@ pub fn cmd_dec_key(sh: &Arc<Shared>, key: &str) -> Result<Value> {
 /// Answer a decision (None: clear the answer), as the page does: POST api/decisions {id, answer}; the reply carries
 /// the record as answered and the covers it leaves. Who's-who answers open the next pairs: the list is fetched again.
 pub fn cmd_answer(sh: &Arc<Shared>, id: String, answer: Option<String>) -> Result<Value> {
+    {
+        // the page shows the answer once it's saved: clicked again meanwhile, it's the same answer (2026-12-07: ten
+        // clicks behind a slow job were ten answers)
+        let mut l = sh.lib.lock().unwrap();
+        let k = (id.clone(), answer.clone());
+        if l.answering.contains(&k) {
+            return Ok(json!("queued already"));
+        }
+        l.answering.push(k);
+    }
     sh.st.lock().unwrap().decisions.pending += 1;
     sh.changed(&["decisions"]);
     queue(sh, move |sh| {
         let r = answer_now(sh, &id, answer.as_deref());
+        {
+            let mut l = sh.lib.lock().unwrap();
+            if let Some(i) = l.answering.iter().position(|k| k.0 == id && k.1 == answer) {
+                l.answering.remove(i);
+            }
+        }
         {
             let mut st = sh.st.lock().unwrap();
             st.decisions.pending = st.decisions.pending.saturating_sub(1);
@@ -1257,7 +1315,9 @@ fn answer_now(sh: &Arc<Shared>, id: &str, answer: Option<&str>) -> Result<()> {
         bail!("no project open");
     }
     let was_open = sh.lib.lock().unwrap().decisions.iter().any(|d| decide::by(d) == "open");
+    let t0 = Instant::now();
     let r = sidecar(sh)?.answer(&pid, id, &json!(answer))?;
+    let t_server = t0.elapsed().as_secs_f64() * 1e3;
     let kind = {
         let mut l = sh.lib.lock().unwrap();
         for k in ["resolved", "edits", "hidden", "persons", "rev", "can_undo", "can_redo"] {
@@ -1284,14 +1344,18 @@ fn answer_now(sh: &Arc<Shared>, id: &str, answer: Option<&str>) -> Result<()> {
         kind
     };
     sh.st.lock().unwrap().decisions.error.clear();
-    log::info(&format!("answered {id}: {}", answer.unwrap_or("(cleared)")));
+    let t1 = Instant::now();
     if kind == "same" || kind == "whose" {
         let dr = sidecar(sh)?.decisions(&pid)?;
         let mut ds = dr["decisions"].as_array().cloned().unwrap_or_default();
         decide::sort(&mut ds);
         sh.lib.lock().unwrap().decisions = ds;
     }
+    let t_list = t1.elapsed().as_secs_f64() * 1e3;
+    let t1 = Instant::now();
     redraw(sh)?;
+    log::info(&format!("answered {id}: {} in {:.0} ms (server {t_server:.0}, list {t_list:.0}, page {:.0})", answer.unwrap_or("(cleared)"),
+        t0.elapsed().as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3));
     let (none_open, filter) = {
         let l = sh.lib.lock().unwrap();
         (!l.decisions.iter().any(|d| decide::by(d) == "open"), l.dec_ui.filter.clone())
@@ -1322,8 +1386,20 @@ pub fn cmd_loop_frames(sh: &Arc<Shared>, pic: usize) -> Value {
         h: l.doc["h"].as_f64().unwrap_or(0.0),
         boxes: &l.boxes,
         missing: l.missing,
+        people: &[],
     };
-    let mut r = decide::loop_frames(&l.decisions, &l.dec_ui, &cx, pic);
+    // the frames each of the selected question's boxes is drawn in (the resolved covers: [tid, cx, cy, side, kind, piece, shown])
+    let ids = decide::wanted_boxes(&l.decisions, &l.dec_ui);
+    let mut drawn: HashMap<String, BTreeSet<usize>> = HashMap::new();
+    for (t, f) in l.doc["resolved"].as_array().into_iter().flatten().enumerate() {
+        for x in f.as_array().into_iter().flatten() {
+            let p = decide::idstr(&x[5]);
+            if ids.contains(&p) {
+                drawn.entry(p).or_default().insert(t);
+            }
+        }
+    }
+    let mut r = decide::loop_frames(&l.decisions, &l.dec_ui, &cx, pic, &drawn);
     drop(l);
     // played as video (loops.rs): the page's item draws loop `key`
     if let Some(fs) = r["frames"].as_array() {

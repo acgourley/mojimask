@@ -10,11 +10,20 @@
 //!
 //! The looks come from mm-analysis (faces::face, appearance::reid_embed) on the default plan: their last bits can
 //! differ from the Python server's (CoreML), so two near-equal candidates can swap places.
+//!
+//! **Looks are worked out together and kept** ([`Looks`]). Each is up to LOOK_SAMPLES frames of a box; until
+//! 2026-12-07 each was read by itself (a seek per frame) and kept in memory by person id, so the first list after
+//! opening the user's 4K party clip worked out 73 looks in 35 s (24 s of it reading ~580 frames out of order, 7 s
+//! faces, 4 s bodies; dev build), with the app's work (every answer clicked) waiting behind it, after every launch.
+//! Now the missing ones are worked out in one pass over their frames in time order (the decoders go forward), and
+//! kept in PROJECT/LOOKS_FILE by what they are made of (the frames and boxes), so a person renumbered by a join, or
+//! the project opened again, finds them.
 use super::project::{people_of, piece_kind, Proj};
 use super::Server;
 use anyhow::Result;
 use mm_core::pyjson::{py_round, Dict, Py};
 use mm_records::resolve as R;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -24,9 +33,136 @@ pub const LOOK_SAMPLES: usize = 8;
 /// (face, body) of a box: mean unit embeddings, each None when there's nothing to compare.
 pub type Look = (Option<Vec<f32>>, Option<Vec<f32>>);
 
-/// look()'s cache: (piece, its frames) -> look
+pub const LOOKS_FILE: &str = "looks.json";
+/// raised when a look is made differently (the file's looks are then dropped)
+const LOOKS_VERSION: i64 = 1;
+
+/// The looks worked out, by what they're made of ([`sample_key`]), kept in PROJECT/LOOKS_FILE.
 #[derive(Default)]
-pub struct Looks(Mutex<HashMap<(String, Vec<i64>), Look>>);
+pub struct Looks {
+    map: Mutex<HashMap<String, Look>>,
+    file: Option<std::path::PathBuf>,
+    made: std::sync::atomic::AtomicUsize,
+}
+
+impl Looks {
+    pub fn open(work: &std::path::Path) -> Looks {
+        let file = work.join(LOOKS_FILE);
+        let mut map = HashMap::new();
+        if let Ok(v) = std::fs::read(&file).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice::<serde_json::Value>(&b)?)) {
+            if v["version"].as_i64() == Some(LOOKS_VERSION) {
+                let vec = |x: &serde_json::Value| x.as_array().map(|a| a.iter().map(|f| f.as_f64().unwrap_or(0.0) as f32).collect::<Vec<f32>>());
+                for (k, l) in v["looks"].as_object().into_iter().flatten() {
+                    map.insert(k.clone(), (vec(&l[0]), vec(&l[1])));
+                }
+            }
+        }
+        Looks { map: Mutex::new(map), file: Some(file), made: Default::default() }
+    }
+
+    /// how many looks were worked out (not found) since the project opened
+    pub fn made(&self) -> usize {
+        self.made.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn save(&self) {
+        let Some(f) = &self.file else { return };
+        let looks: serde_json::Map<String, serde_json::Value> =
+            self.map.lock().unwrap().iter().map(|(k, l)| (k.clone(), serde_json::json!([l.0, l.1]))).collect();
+        let tmp = f.with_extension("json.tmp");
+        let body = serde_json::json!({"version": LOOKS_VERSION, "looks": looks});
+        if std::fs::write(&tmp, body.to_string()).and_then(|_| std::fs::rename(&tmp, f)).is_err() {
+            let _ = std::fs::remove_file(&tmp); // only a cache: worked out again next time
+        }
+    }
+}
+
+/// The frames and boxes a look of `boxes` is made of: up to LOOK_SAMPLES of its frames, spread out.
+fn samples(boxes: &OMap) -> Vec<(i64, [f64; 3])> {
+    let mut ts: Vec<i64> = boxes.keys.clone();
+    ts.sort();
+    let step = (ts.len() / LOOK_SAMPLES).max(1);
+    ts.iter().step_by(step).take(LOOK_SAMPLES).map(|t| (*t, boxes.v[t])).collect()
+}
+
+fn sample_key(s: &[(i64, [f64; 3])]) -> String {
+    s.iter().map(|(t, c)| format!("{t}:{:.2},{:.2},{:.2}", c[0], c[1], c[2])).collect::<Vec<_>>().join(";")
+}
+
+/// Work out the looks of `wanted` (samples) not kept yet: their frames read once each, in time order, on as many
+/// threads as the project has decoders (each goes forward).
+fn make_looks(srv: &Server, p: &Proj, wanted: &[Vec<(i64, [f64; 3])>]) {
+    let mut todo: Vec<(String, &Vec<(i64, [f64; 3])>)> = vec![];
+    {
+        let m = p.looks.map.lock().unwrap();
+        for w in wanted {
+            let k = sample_key(w);
+            if !m.contains_key(&k) && !todo.iter().any(|(x, _)| *x == k) {
+                todo.push((k, w));
+            }
+        }
+    }
+    if todo.is_empty() {
+        return;
+    }
+    let mut by_t: std::collections::BTreeMap<i64, Vec<(usize, [f64; 3])>> = Default::default();
+    for (i, (_, w)) in todo.iter().enumerate() {
+        for (t, c) in w.iter() {
+            by_t.entry(*t).or_default().push((i, *c));
+        }
+    }
+    let frames: Vec<(i64, Vec<(usize, [f64; 3])>)> = by_t.into_iter().collect();
+    let models = srv.models();
+    type Got = (usize, i64, Option<Vec<f32>>, Option<mm_vision::Mat<u8>>);
+    let threads = 2usize.min(frames.len()).max(1);
+    let per = frames.len().div_ceil(threads);
+    let got: Vec<Got> = std::thread::scope(|sc| {
+        let hs: Vec<_> = frames
+            .chunks(per)
+            .map(|chunk| {
+                let models = &models;
+                sc.spawn(move || {
+                    let mut out: Vec<Got> = vec![];
+                    for (t, boxes) in chunk {
+                        let Ok(img) = p.frames.try_get(*t) else { continue };
+                        for (i, c) in boxes {
+                            let face = crate::evidence::face(models, &img, c).and_then(|f| f.emb);
+                            let sk = if !p.poses.is_empty() && (*t as usize) < p.poses.len() {
+                                mm_analysis::pose_util::pose_for_head(&p.poses[*t as usize], c, 0.25)
+                            } else {
+                                None
+                            };
+                            let bb = mm_analysis::appearance::body_box(c, sk);
+                            let crop = mm_analysis::appearance::crop(&img, &bb, 0.0).filter(|cr| cr.rows.min(cr.cols) >= 16);
+                            out.push((*i, *t, face, crop));
+                        }
+                    }
+                    out
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    let mut per_look: Vec<Vec<Got>> = (0..todo.len()).map(|_| vec![]).collect();
+    for g in got {
+        per_look[g.0].push(g);
+    }
+    let mut made = vec![];
+    for (i, mut g) in per_look.into_iter().enumerate() {
+        g.sort_by_key(|x| x.1); // in time order, as each look was read before
+        let fs: Vec<Vec<f32>> = g.iter().filter_map(|x| x.2.clone()).collect();
+        let crops: Vec<mm_vision::Mat<u8>> = g.into_iter().filter_map(|x| x.3).collect();
+        let face = (!fs.is_empty()).then(|| unit(&mm_core::np::mean_rows_f32(&fs.iter().map(|v| v.as_slice()).collect::<Vec<_>>())));
+        let body = (!crops.is_empty()).then(|| {
+            let e = mm_analysis::appearance::reid_embed(&models, &crops);
+            unit(&mm_core::np::mean_rows_f32(&e.iter().map(|v| v.as_slice()).collect::<Vec<_>>()))
+        });
+        made.push((todo[i].0.clone(), (face, body)));
+    }
+    p.looks.made.fetch_add(made.len(), std::sync::atomic::Ordering::Relaxed);
+    p.looks.map.lock().unwrap().extend(made);
+    p.looks.save();
+}
 
 /// An insertion-ordered {t: c} (Python's dict).
 #[derive(Default, Clone)]
@@ -53,46 +189,16 @@ fn unit(v: &[f32]) -> Vec<f32> {
     mm_core::np::unit_f32(v)
 }
 
-/// review_server.look(piece, boxes).
-fn look(srv: &Server, p: &Proj, piece: &str, boxes: &OMap) -> Look {
-    let mut ts: Vec<i64> = boxes.keys.clone();
-    ts.sort();
-    let key = (piece.to_string(), ts.clone());
-    if let Some(l) = p.looks.0.lock().unwrap().get(&key) {
+/// review_server.look(piece, boxes): the boxes' face and body, worked out (with any others wanted: [`make_looks`])
+/// unless kept.
+fn look(srv: &Server, p: &Proj, boxes: &OMap) -> Look {
+    let w = samples(boxes);
+    let k = sample_key(&w);
+    if let Some(l) = p.looks.map.lock().unwrap().get(&k) {
         return l.clone();
     }
-    let step = (ts.len() / LOOK_SAMPLES).max(1);
-    let ts: Vec<i64> = ts.iter().step_by(step).take(LOOK_SAMPLES).copied().collect();
-    let models = srv.models();
-    let (mut fs, mut crops) = (vec![], vec![]);
-    for t in ts {
-        let Ok(img) = p.frames.try_get(t) else { continue };
-        let c = boxes.v[&t];
-        if let Some(f) = crate::evidence::face(&models, &img, &c) {
-            if let Some(e) = f.emb {
-                fs.push(e);
-            }
-        }
-        let sk = if !p.poses.is_empty() && (t as usize) < p.poses.len() {
-            mm_analysis::pose_util::pose_for_head(&p.poses[t as usize], &c, 0.25)
-        } else {
-            None
-        };
-        let bb = mm_analysis::appearance::body_box(&c, sk);
-        if let Some(cr) = mm_analysis::appearance::crop(&img, &bb, 0.0) {
-            if cr.rows.min(cr.cols) >= 16 {
-                crops.push(cr);
-            }
-        }
-    }
-    let face = (!fs.is_empty()).then(|| unit(&mm_core::np::mean_rows_f32(&fs.iter().map(|v| v.as_slice()).collect::<Vec<_>>())));
-    let body = (!crops.is_empty()).then(|| {
-        let e = mm_analysis::appearance::reid_embed(&models, &crops);
-        unit(&mm_core::np::mean_rows_f32(&e.iter().map(|v| v.as_slice()).collect::<Vec<_>>()))
-    });
-    let out = (face, body);
-    p.looks.0.lock().unwrap().insert(key, out.clone());
-    out
+    make_looks(srv, p, &[w]);
+    p.looks.map.lock().unwrap().get(&k).cloned().unwrap_or((None, None))
 }
 
 /// review_server.likeness: (score, words) on the scan's scale (questions.score: face_term + body_term).
@@ -152,6 +258,17 @@ pub fn questions(srv: &Server, p: &Proj, edits: &Py, facts: &[Py]) -> Result<Vec
     }).unwrap_or_default();
     let persons: Vec<serde_json::Value> = people_of(&p.real, &pf).into_iter().filter(|q| q["kind"] == "scan" || q["kind"] == "yours").collect();
     let scan_mats: Vec<mm_scan::np::M23> = p.mats.iter().copied().collect();
+    // twice: once to list the looks it compares (worked out together: make_looks), then with them
+    let mut run = |want: Option<&RefCell<Vec<Vec<(i64, [f64; 3])>>>>| -> Vec<Py> {
+        let look = |boxes: &OMap| -> Look {
+            match want {
+                Some(w) => {
+                    w.borrow_mut().push(samples(boxes));
+                    (None, None)
+                }
+                None => look(srv, p, boxes),
+            }
+    };
     let mut out = vec![];
     for mid in &yours {
         let mine = &at[mid];
@@ -196,7 +313,7 @@ pub fn questions(srv: &Server, p: &Proj, edits: &Py, facts: &[Py]) -> Result<Vec
                 }
             }
         }
-        let me = look(srv, p, mine_tid.as_deref().unwrap_or(mid), &own);
+        let me = look(&own);
         let cm = part.c(mid);
         let mut cands: Vec<(f64, Py)> = vec![];
         for pp in &persons {
@@ -235,7 +352,7 @@ pub fn questions(srv: &Server, p: &Proj, edits: &Py, facts: &[Py]) -> Result<Vec
                 }
             }
             let near = near.unwrap();
-            let (sim, words) = likeness(&me, &look(srv, p, &tid, &obs));
+            let (sim, words) = likeness(&me, &look(&obs));
             let mut piece = ps[0].clone();
             for q in &ps {
                 if at[q].len() > at[&piece].len() {
@@ -316,5 +433,10 @@ pub fn questions(srv: &Server, p: &Proj, edits: &Py, facts: &[Py]) -> Result<Vec
         }
         out.push(Py::Dict(q));
     }
-    Ok(out)
+    out
+    };
+    let want = RefCell::new(vec![]);
+    run(Some(&want));
+    make_looks(srv, p, &want.into_inner());
+    Ok(run(None))
 }

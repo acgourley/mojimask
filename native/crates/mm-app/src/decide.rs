@@ -6,6 +6,11 @@
 //! 1-3 by slot (1 keep it, 2 not a face / different, 3 someone else), 0-9 for "whose face", J/K or arrows to move.
 //! Developer mode adds the rules' answers, filters by kind and the evidence numbers.
 //!
+//! People's Why lists one person's decisions (every box of theirs), with the people they have same-person questions
+//! with, likeliest first; picking one lists only the questions between the two, closest match first, so a rule's
+//! wrong "different" is found and answered without reading hundreds (2026-12-07: the user's party clip had 534
+//! questions about one person).
+//!
 //! Pictures: crops of the scanned frames, cut and scaled by the project's server (`/api/frames/NNNNN.jpg?x=&y=&w=&h=`,
 //! the page adds `&px=` for the size it draws at: [`crop_url`]), given here as that URL, the square in frame pixels
 //! (centre, half side) and the boxes to outline. The selected question's pictures
@@ -14,12 +19,14 @@
 use crate::text::{v, Text};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// rows drawn in the list
 pub const MAX: usize = 80;
-/// the longest loop, seconds (a box on screen longer plays faster)
+/// the longest loop, seconds (a box on screen longer plays faster, up to LOOP_MAX_SPEED)
 const LOOP_MAX_S: f64 = 6.0;
+/// the fastest a loop plays: faster, the user couldn't follow it (2026-12-07); a longer box makes a longer loop
+const LOOP_MAX_SPEED: usize = 2;
 pub const SOMEONE_NEW: &str = "someone new";
 
 /// What the person chose on the page (not the records).
@@ -32,11 +39,25 @@ pub struct Ui {
     pub piece: Option<String>,
     /// with the piece: also the questions where it is only the grey box
     pub nearby: bool,
+    /// only one person's decisions (People's Why): a box of theirs, and all their boxes as of the last redraw
+    pub who: Option<String>,
+    pub who_pieces: BTreeSet<String>,
+    /// with `who`: only the questions between them and one other person
+    pub with: Option<With>,
+}
+
+/// The other person picked, as they were when picked: so the list holds still while its answers join or part them.
+#[derive(Clone, Debug)]
+pub struct With {
+    pub tid: String,
+    pub label: String,
+    pub theirs: BTreeSet<String>,
+    pub mine: BTreeSet<String>,
 }
 
 impl Default for Ui {
     fn default() -> Self {
-        Ui { filter: "open".into(), kind: "all".into(), cur: 0, piece: None, nearby: false }
+        Ui { filter: "open".into(), kind: "all".into(), cur: 0, piece: None, nearby: false, who: None, who_pieces: BTreeSet::new(), with: None }
     }
 }
 
@@ -48,10 +69,50 @@ fn next_to(d: &Value, piece: &str) -> bool {
 }
 /// decisions.html about(): every record, or (a piece chosen) its own, and with `nearby` the ones it's the grey box in
 fn about(d: &Value, ui: &Ui) -> bool {
+    let (p, q) = (idstr(&d["about"]["piece"]), idstr(&d["about"]["person"]));
+    if let Some(w) = &ui.with {
+        let (a, w) = (&w.mine, &w.theirs);
+        return (a.contains(&p) && w.contains(&q)) || (w.contains(&p) && a.contains(&q));
+    }
+    if ui.who.is_some() {
+        return ui.who_pieces.contains(&p) || ui.who_pieces.contains(&q);
+    }
     match &ui.piece {
         None => true,
         Some(p) => own(d, p) || (ui.nearby && next_to(d, p)),
     }
+}
+
+/// A person as the Why filter needs them: their id, how the pages name them (their name, else "Person 12", as Edit
+/// does) and their boxes.
+#[derive(Clone, Debug, Default)]
+pub struct Who {
+    pub tid: String,
+    pub label: String,
+    pub pieces: BTreeSet<String>,
+}
+
+/// Everyone in the resolved covers (`/api/init`: per frame [tid, cx, cy, side, kind, piece, shown]), as People counts
+/// them.
+pub fn people_of(tx: &Text, doc: &Value) -> Vec<Who> {
+    let mut out: Vec<Who> = vec![];
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for f in doc["resolved"].as_array().into_iter().flatten() {
+        for x in f.as_array().into_iter().flatten() {
+            let Some(a) = x.as_array().filter(|a| a.len() >= 6) else { continue };
+            let tid = idstr(&a[0]);
+            let i = *at.entry(tid.clone()).or_insert_with(|| {
+                out.push(Who { tid: tid.clone(), ..Default::default() });
+                out.len() - 1
+            });
+            out[i].pieces.insert(idstr(&a[5]));
+        }
+    }
+    let edits = &doc["edits"];
+    for w in &mut out {
+        w.label = crate::editor::person_label(tx, &w.tid, edits);
+    }
+    out
 }
 
 /// The open project, as the pictures need it.
@@ -66,6 +127,8 @@ pub struct Ctx<'a> {
     /// /api/boxes per piece id: frame -> [x0, y0, x1, y1] (None: a box the server can't follow)
     pub boxes: &'a HashMap<String, Option<BTreeMap<usize, [f64; 4]>>>,
     pub missing: bool,
+    /// everyone ([`people_of`]): the Why filter's people
+    pub people: &'a [Who],
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -91,6 +154,11 @@ pub struct DecisionsState {
     pub nearby_text: String,
     pub all_text: String,
     pub split_hint: String,
+    /// only one person's decisions (People's Why): the bar says who, and offers the people they might be
+    pub who: String,
+    pub who_text: String,
+    pub with_label: String,
+    pub with: Vec<Pill>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -487,6 +555,10 @@ pub fn shown<'a>(ds: &'a [Value], ui: &Ui) -> Vec<&'a Value> {
     if let Some(p) = &ui.piece {
         l.sort_by_key(|d| !own(d, p)); // its own questions first (stable)
     }
+    if ui.with.is_some() {
+        // two people: the closest matches first, where a rule's "different" is most likely wrong
+        l.sort_by(|a, b| num(&b["evidence"], "score").total_cmp(&num(&a["evidence"], "score")));
+    }
     l
 }
 
@@ -506,6 +578,11 @@ pub fn wanted_boxes(ds: &[Value], ui: &Ui) -> Vec<String> {
 
 pub fn view(ds: &[Value], ui: &mut Ui, cx: &Ctx) -> DecisionsState {
     let tx = cx.text;
+    // the person's boxes now (an answer can join or part them)
+    let me = ui.who.as_ref().and_then(|a| cx.people.iter().find(|w| w.pieces.contains(a)));
+    if let Some(a) = &ui.who {
+        ui.who_pieces = me.map(|w| w.pieces.clone()).unwrap_or_else(|| BTreeSet::from([a.clone()]));
+    }
     let mut c: HashMap<&str, usize> = HashMap::new();
     let mut tot: HashMap<&str, usize> = HashMap::new();
     for d in ds {
@@ -616,8 +693,65 @@ pub fn view(ds: &[Value], ui: &mut Ui, cx: &Ctx) -> DecisionsState {
             None => String::new(),
         },
         all_text: tx.s("decisions.piece.all"),
-        split_hint: tx.s("decisions.piece.split_hint"),
+        split_hint: if ui.who.is_some() { String::new() } else { tx.s("decisions.piece.split_hint") },
+        who: ui.who.clone().unwrap_or_default(),
+        who_text: who_text(ds, ui, cx, me),
+        with_label: if ui.who.is_some() { tx.s("decisions.who.with") } else { String::new() },
+        with: with_pills(ds, ui, cx),
     }
+}
+
+/// What the bar says about the person (and the one picked with them).
+fn who_text(ds: &[Value], ui: &Ui, cx: &Ctx, me: Option<&Who>) -> String {
+    let tx = cx.text;
+    if ui.who.is_none() {
+        return String::new();
+    }
+    let n = ds.iter().filter(|d| about(d, ui)).count();
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let name = esc(&me.map(|w| w.label.clone()).unwrap_or_default());
+    match &ui.with {
+        Some(w) => tx.t("decisions.who.pair_html", &v(&[("who", name), ("with", esc(&w.label)), ("n", n.to_string())])),
+        None if n == 0 => tx.s("decisions.who.none"),
+        None => tx.t("decisions.who.mine_html", &v(&[("who", name), ("n", n.to_string())])),
+    }
+}
+
+/// The people the person has same-person questions with, likeliest first (their best match score): one to pick.
+fn with_pills(ds: &[Value], ui: &Ui, cx: &Ctx) -> Vec<Pill> {
+    if ui.who.is_none() {
+        return vec![];
+    }
+    let owner: HashMap<&str, &Who> = cx.people.iter().flat_map(|w| w.pieces.iter().map(move |p| (p.as_str(), w))).collect();
+    let mine = &ui.who_pieces;
+    let mut by: HashMap<&str, (usize, f64)> = HashMap::new();
+    for d in ds.iter().filter(|d| s(d, "kind") == "same") {
+        let (p, q) = (idstr(&d["about"]["piece"]), idstr(&d["about"]["person"]));
+        let other = if mine.contains(&p) && !mine.contains(&q) {
+            q
+        } else if mine.contains(&q) && !mine.contains(&p) {
+            p
+        } else {
+            continue;
+        };
+        let Some(w) = owner.get(other.as_str()) else { continue };
+        let e = by.entry(w.tid.as_str()).or_insert((0, f64::MIN));
+        e.0 += 1;
+        e.1 = e.1.max(num(&d["evidence"], "score"));
+    }
+    let mut l: Vec<(&str, usize, f64)> = by.into_iter().map(|(t, (n, sc))| (t, n, sc)).collect();
+    l.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let on = ui.with.as_ref().map(|w| w.tid.as_str());
+    let mut out: Vec<Pill> = l
+        .into_iter()
+        .take(16)
+        .map(|(t, n, _)| Pill { key: t.into(), label: cx.people.iter().find(|w| w.tid == t).map(|w| w.label.clone()).unwrap_or_default(), n, on: on == Some(t) })
+        .collect();
+    // the one picked stays, chosen, after its answers joined them
+    if let Some(w) = ui.with.as_ref().filter(|w| !out.iter().any(|p| p.key == w.tid)) {
+        out.insert(0, Pill { key: w.tid.clone(), label: w.label.clone(), n: ds.iter().filter(|d| about(d, ui)).count(), on: true });
+    }
+    out
 }
 
 fn detail(d: &Value, cx: &Ctx) -> Detail {
@@ -725,9 +859,14 @@ fn detail(d: &Value, cx: &Ctx) -> Detail {
     }
 }
 
-/// The frames picture `pic` of the selected question plays: its box's own frames, first detection to last, at most
-/// LOOP_MAX_S seconds' worth (decisions.html Loops.plan). Empty: it stays still (a box seen once, one you drew).
-pub fn loop_frames(ds: &[Value], ui: &Ui, cx: &Ctx, pic: usize) -> Value {
+/// The frames picture `pic` of the selected question plays: its box's own frames, at most LOOP_MAX_S seconds' worth
+/// at up to LOOP_MAX_SPEED (decisions.html Loops.plan). Empty: it stays still (a box seen once, one you drew).
+///
+/// Only the frames where the box is drawn (`drawn`: frame numbers per piece, from the resolved covers), when it is
+/// drawn at all: the track runs from its first detection to its last, and a track the scan joined across a gap
+/// (2026-12-07, the user's party clip: piece 157, seen at frames 212-254 and 1124-1235) has few positions in between,
+/// so the loop swept a box about the frame (each missing frame took the nearest position) where the video draws none.
+pub fn loop_frames(ds: &[Value], ui: &Ui, cx: &Ctx, pic: usize, drawn: &HashMap<String, BTreeSet<usize>>) -> Value {
     let l = shown(ds, ui);
     let Some(d) = l.get(ui.cur) else { return json!([]) };
     let ss = stills(d);
@@ -739,19 +878,22 @@ pub fn loop_frames(ds: &[Value], ui: &Ui, cx: &Ctx, pic: usize) -> Value {
     if cx.fps <= 0.0 || life.is_empty() {
         return json!([]);
     }
+    // the other box: where it is then, or within a few frames (it isn't swept across a gap either)
     let at = |m: Option<&BTreeMap<usize, [f64; 4]>>, t: usize| -> Option<[f64; 4]> {
         let m = m?;
-        if let Some(b) = m.get(&t) {
-            return Some(*b);
-        }
-        m.iter().min_by_key(|(u, _)| (**u as i64 - t as i64).abs()).map(|(_, b)| *b)
+        m.range(t.saturating_sub(3)..=t + 3).min_by_key(|(u, _)| (**u as i64 - t as i64).abs()).map(|(_, b)| *b)
     };
-    let (a, z) = (*life.keys().next().unwrap(), *life.keys().last().unwrap());
-    let step = (((z - a + 1) as f64) / (LOOP_MAX_S * cx.fps)).ceil().max(1.0) as usize;
+    let key = idstr(&d["about"][if pm.is_some() { "piece" } else { "person" }]);
+    let mut ts: Vec<usize> = match drawn.get(&key).filter(|d| d.iter().any(|t| life.contains_key(t))) {
+        Some(d) => life.keys().filter(|t| d.contains(t)).copied().collect(),
+        None => life.keys().copied().collect(), // not drawn at all (not a face, hidden): where the scan had it
+    };
+    let (a, z) = (ts[0], ts[ts.len() - 1]);
+    let step = ((ts.len() as f64) / (LOOP_MAX_S * cx.fps)).ceil().clamp(1.0, LOOP_MAX_SPEED as f64) as usize;
+    ts = ts.into_iter().step_by(step).collect();
     let (_, _, half) = crop(&boxes_of(st));
     let mut out = vec![];
-    let mut t = a;
-    while t <= z {
+    for t in ts {
         let f = Still { t, piece: if st.piece.is_some() { at(pm, t) } else { None }, person: if st.person.is_some() { at(qm, t) } else { None } };
         let c = if wide {
             cx.wide_of(&f)
@@ -760,7 +902,6 @@ pub fn loop_frames(ds: &[Value], ui: &Ui, cx: &Ctx, pic: usize) -> Value {
             Crop::new(cx.base, t, (x, y, half), f.piece, f.person)
         };
         out.push(c);
-        t += step;
     }
     if out.len() < 2 {
         return json!([]);
